@@ -72,7 +72,11 @@ class Agent:
         """Process one user message. May involve multiple LLM/tool rounds."""
         self.messages.append({"role": "user", "content": user_input})
         self.context.maybe_compress(self.messages, self.llm)
-
+        """
+        1.  核心代码!!: Agent = 执行器，LLM = 决策指挥中心
+        2. LLM 给工具 → Agent 执行 → 把结果塞回历史 → 再问 LLM
+        3. LLM 不给工具 → Agent 直接 return
+        """
         for _ in range(self.max_rounds):
             resp = self.llm.chat(
                 messages=self._full_messages(),
