@@ -151,6 +151,10 @@ class Agent:
         """Consent check for one call. None means go ahead; a string is the
         refusal, returned as the tool result instead of executing."""
         # plan mode outranks consent, even --yes: while it's on nothing mutates
+        #`Permission.READ_ONLY` 是一个只有 4 个元素的 frozenset：`{"read_file", "glob", "grep", "todo_write"}` 。
+        # `_permit` L149 的判断就是"plan_mode 开着 + 工具名不在这 4 个里 → 拒"。
+        # bash、write_file、edit_file、agent 这 4 个不在里面 → 被拒。
+        # grep、read_file、glob、todo_write 在里面 → 放行
         if self.plan_mode and tc.name not in Permission.READ_ONLY:
             return (
                 "Plan mode is on, so this call was refused: plan mode is "
