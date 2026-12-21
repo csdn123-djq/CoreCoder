@@ -140,7 +140,6 @@ r = c_agent._permit(FakeTC("bash", {"command": "ls"}))
 print(f"    plan_mode=True, tc=bash          → _permit: {'拒绝' if r else '放行'}  {r[:60] if r else ''}")
 r2 = c_agent._permit(FakeTC("grep", {"pattern": "x"}))
 print(f"    plan_mode=True, tc=grep (read)   → _permit: {'拒绝' if r2 else '放行'}")
-print("    ↑ plan mode outrank 一切，即使 hooks/permission 放行也拒绝")
 
 # ── Gate 3: Permission 实例 ──
 print("\n  Gate 3: Permission 实例")
@@ -148,7 +147,6 @@ c_agent.plan_mode = False
 perm = Permission()  # 默认 ask=None, allow_all=False
 r = c_agent._permit(FakeTC("bash", {"command": "ls"}))
 print(f"    Permission(默认), tc=bash        → _permit: {'拒绝' if r else '放行'}  {r[:70] if r else ''}")
-print("    ↑ 默认 Permission 实例 ask=None, 非 READ_ONLY 一律拒绝（one-shot 安全）")
 
 r2 = c_agent._permit(FakeTC("grep", {"pattern": "x"}))
 print(f"    Permission(默认), tc=grep        → _permit: {'拒绝' if r2 else '放行'}")
