@@ -70,7 +70,9 @@ class Agent:
 
     def chat(self, user_input: str, on_token=None, on_tool=None, on_reasoning=None) -> str:
         """Process one user message. May involve multiple LLM/tool rounds."""
+        #将用户的input追加到 历史对话中
         self.messages.append({"role": "user", "content": user_input})
+        # 窗口快 满时 ，上下文执行压缩的动作
         self.context.maybe_compress(self.messages, self.llm)
         """
         1.  核心代码!!: Agent = 执行器，LLM = 决策指挥中心
