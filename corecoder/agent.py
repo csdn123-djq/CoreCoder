@@ -42,6 +42,8 @@ class Agent:
         self.context = ContextManager(max_tokens=max_context_tokens)
         self.max_rounds = max_rounds
         self._system = system_prompt(self.tools, project_instructions=project_instructions)
+        # plan_mode 的动机是"给用户一个先审后改的安全闸门"： 当用户重新审视ok后，在plant_mode=false 允许Agent修改
+        # ——当你让 agent 做高风险操作（重构、删文件、改 schema）时，你想先看它打算怎么干，确认没问题再让它动手。
         self.plan_mode = False  # toggled by /plan; while on, mutating tools are refused
 
         # wire up sub-agent capability
@@ -101,10 +103,13 @@ class Agent:
                     tc = resp.tool_calls[0]
                     if on_tool:
                         on_tool(tc.name, tc.arguments)
+                        #对tool进行前置处理，为错则直接中断
                     result = self._pre_hooks(tc) or self._permit(tc)
                     if result is None:
+                        # 代表着真正的执行 tool工具。
                         result = self._exec_tool(tc)
                         self._post_hooks(tc, result)
+                        # self.messages是字典dict模式的 List集合
                     self.messages.append({
                         "role": "tool",
                         "tool_call_id": tc.id,
