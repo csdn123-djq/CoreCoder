@@ -93,12 +93,14 @@ class LLMResponse:
             tool_calls_for_api = []       # 创建空列表
             for tc in self.tool_calls:    # for 循环遍历
                 # arguments 在 ToolCall 里是 dict，协议要求 JSON 字符串
+                # tc.arguments： 转变成JSON格式
                 args_json_str = json.dumps(tc.arguments)
                 one_tool_call_dict = {
                     "id": tc.id,
                     "type": "function",
                     "function": {
                         "name": tc.name,
+                        # argument： 是参数，以Json形式存在
                         "arguments": args_json_str,
                     },
                 }
@@ -146,8 +148,8 @@ def _load_pricing() -> dict:
             input_price = float(price_list[0])
             output_price = float(price_list[1])
             overrides_clean[model_name] = (input_price, output_price)
-
-        pricing.update(overrides_clean)   # 用户表同名 key 覆盖内置表
+        # 使用 overrides_clean去覆盖原来的pricing： 相同即覆盖更新，未存在即添加进去
+        pricing.update(overrides_clean)
     except OSError:
         pass    # 文件不存在 → 跳过，继续用内置表
     except ValueError:
@@ -268,6 +270,7 @@ class LLM:
     @property
     def estimated_cost(self):
         """估算累计费用（美元）。"""
+        # 获取对象的属性值：获取_usage_by_model属性的值
         usage_dict = getattr(self, "_usage_by_model", None)
 
         # ── 原 llm.py 写法 ─────────────────────────────────────
@@ -276,6 +279,7 @@ class LLM:
         # ── 全部去糖 ─────────────────────────────────────────────
 
         if usage_dict is not None:
+            # 加锁，调用acquire()
             with self._usage_lock:
                 model_usage_for_function = {}
                 for model, counts in usage_dict.items():
@@ -294,7 +298,7 @@ class LLM:
             model_usage_for_function = {
                 self.model: (self.total_prompt_tokens, self.total_completion_tokens),
             }
-
+         # 根据模型 去计算总费用： 按模型分别计算总费用（美元）
         return estimate_cost_for_usage(model_usage_for_function)
 
     def _check_budget(self):
@@ -302,7 +306,7 @@ class LLM:
         budget = getattr(self, "max_cost_usd", None)
         if budget is None:
             return   # 没配预算 → 放行
-
+        # 计算模型的总费用多少
         cost = self.estimated_cost
         if cost is None:
             # cost 算不出来（某个模型没定价）
@@ -313,7 +317,7 @@ class LLM:
                     f"because pricing is missing."
                 )
             return   # 还没花钱 → 放行第一次调用
-
+        # 成本  > 预算费用： 抛出异常
         if cost >= budget:
             raise BudgetExceededError(
                 f"Estimated cost ${cost:.6f} has reached the budget ${budget:.6f}."
@@ -342,14 +346,17 @@ class LLM:
             try:
                 return self._call_with_retry(params)
             except BadRequestError as e:
+                # 修复参数名，如：新模型不接受 max_tokens，要改名成 max_completion_tokens
                 fixed = _adapt_rejected_param(params, e)
                 if fixed:
+                # continue 的作用：跳过本次循环剩下的代码，直接回到 while True 的开头，用修改后的参数再次发起请求
                     continue   # 改了参数 → 再试一次
 
-                # 最后一招：有些旧 provider 不认 stream_options
                 if "stream_options" not in params:
-                    raise   # 也没 stream_options → 真不知道怎么修，冒泡
-                # pop 返回值我们不关心，直接 del 也可以
+                    raise
+                # 检查参数里有没有 stream_options。
+                # 如果有，执行 del params["stream_options"]（删除这个可能导致报错的参数）。
+                #del后再次走到 While True，发起请求
                 del params["stream_options"]
 
     def chat(self, messages, tools=None, on_token=None, on_reasoning=None):
@@ -374,6 +381,7 @@ class LLM:
         #   models = (self.model, *(m for m in self.fallback_models if m != self.model))
         # ── 去糖后 ─────────────────────────────────────────────
         models = [self.model]
+        # 兜底数组，循环并添加到 数组中供调用时兜底使用
         for m in self.fallback_models:
             if m != self.model:
                 models.append(m)
@@ -391,6 +399,7 @@ class LLM:
                 # ── 原 llm.py: **self.extra ─────────────────────
                 #    去糖：手动展开成 dict copy
             }
+           # 遍历 extra等参数下的键值对，然后存储在params
             for key, value in self.extra.items():
                 params[key] = value
 
@@ -404,6 +413,7 @@ class LLM:
             except Exception as e:
                 # fallback 只在"请求尚未开始流式"时才生效
                 more_fallbacks_exist = model_index + 1 < len(models)
+                # 如果备用模型可用 + 返回的常见错误： 交给下个兜底模型 发起调用
                 if more_fallbacks_exist and self._is_transient_error(e):
                     last_err = e
                     continue   # 切下一个模型
