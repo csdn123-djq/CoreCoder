@@ -424,7 +424,9 @@ class LLM:
                 self.on_fallback(model)
 
             # ══════════════════════════════════════════════════════
-            # 内层 for —— mid-stream 重试
+            # 内层 for —— mid-stream 重试：
+            # 在流式数据传输的过程中，如果因为网络波动等临时原因导致传输中断，程序会自动丢弃当前不完整的流，
+            # 并重新发起一次全新的请求，直到成功或达到最大重试次数
             # ══════════════════════════════════════════════════════
             for attempt in range(3):
                 try:
@@ -454,7 +456,11 @@ class LLM:
         raise last_err
 
     def _drain(self, stream, on_token, on_reasoning, model=None):
-        """消费一个 stream，拼成 LLMResponse。"""
+        """
+        流式输出（Streaming）是目前大模型工程化落地的标准配置
+        LLM 底层是“流”的，数据是被 SSE 协议切碎成一个个 Chunk 推过来的，
+        所以代码中需要一个 _drain 方法作为流式数据聚合器
+        消费一个 stream，拼成 LLMResponse。"""
         content_parts = []
         reasoning_parts = None    # 延迟初始化：没有 thinking model 就不分配
         tc_map = {}               # index -> {"id":..., "name":..., "args":...}
