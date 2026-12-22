@@ -49,6 +49,7 @@ class EditFileTool(Tool):
         from .base import FILE_MUTATION_LOCK
 
         try:
+            # 加锁： 串行化操作
             with FILE_MUTATION_LOCK:
                 p = Path(file_path).expanduser().resolve()
                 if not p.exists():
