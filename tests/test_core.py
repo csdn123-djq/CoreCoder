@@ -200,6 +200,7 @@ def test_estimate_tokens_tiered_by_content():
 def test_context_snip():
     ctx = ContextManager(max_tokens=3000)
     msgs = [
+        #x\n ： 两个字符：x一个，`\n` （换行符）→ 1 个字符
         {"role": "tool", "tool_call_id": "t1", "content": "x\n" * 1000},
     ]
     print(f"\n===== test_context_snip =====")
@@ -217,6 +218,7 @@ def test_context_snip():
     after_content = msgs[0]["content"]
     print(f"\n截断后:")
     print(f"  _snip 是否触发 : {changed}  (>1500 字符且 >6 行才触发)")
+    print(f"  content    : \n{ after_content } \n 数量{len(after_content)}字符")
     print(f"  content 长度   : {len(after_content)} 字符")
     print(f"  行数           : {len(after_content.splitlines())}")
     after = estimate_tokens(msgs)
@@ -239,7 +241,7 @@ def test_context_compress():
     print(f"\n压缩前:")
     print(f"  消息数         : {len(msgs)}")
     before = estimate_tokens(msgs)
-    print(f"  estimate_tokens: {before}")
+    print(f" 计算Token数：estimate_tokens: {before}")
     print(f"  是否超 _snip_at    : {before > ctx._snip_at}")
     print(f"  是否超 _summarize : {before > ctx._summarize_at}")
     print(f"  是否超 _collapse  : {before > ctx._collapse_at}")
@@ -406,6 +408,75 @@ def test_split_prior_summary_preserves_valid_string_summary():
         print(f"    rest[{i}] role={m['role']:9s} content={m.get('content')!r}")
     assert prior == "earlier fact"
     assert rest == [{"role": "user", "content": "recent question"}]
+
+
+# --- Layer 2 with real LLM (DeepSeek) ---
+
+def test_layer2_summarize_with_real_deepseek():
+    """Layer 2 LLM 摘要路径: 用真实 DeepSeek API 压缩历史对话。
+
+    与上面的测试不同，这里 llm=None 走 fallback；
+    这个测试传入真实的 LLM，走 _get_summary 的 LLM 分支。
+    """
+    from corecoder.config import Config
+
+    config = Config.from_env()
+    print(f"\n===== test_layer2_summarize_with_real_deepseek =====")
+    print(f"model            : {config.model}")
+    print(f"base_url         : {config.base_url}")
+    print(f"api_key 是否设置 : {bool(config.api_key)}")
+
+    if not config.api_key:
+        pytest.skip("未配置 DEEPSEEK_API_KEY，跳过真实 LLM 测试")
+
+    llm = LLM(
+        model=config.model,
+        api_key=config.api_key,
+        base_url=config.base_url,
+    )
+
+    # 构造 20 轮带上下文的对话，内容包含可提取的文件路径和错误信息
+    msgs = []
+    for i in range(20):
+        msgs.append({"role": "user", "content": f"请查看 config.py 第 {i} 行并修复错误 {i}"})
+        msgs.append({"role": "assistant", "content": None, "tool_calls": [{"id": f"c{i}"}]})
+        msgs.append({"role": "tool", "tool_call_id": f"c{i}", "content": f"已读取 config.py 第 {i} 行: line content {i}"})
+
+    ctx = ContextManager(max_tokens=2000)
+    before = estimate_tokens(msgs)
+    print(f"\n压缩前:")
+    print(f"  消息数         : {len(msgs)}")
+    print(f"  estimate_tokens: {before}")
+    print(f"  _summarize_at  : {ctx._summarize_at}")
+
+    # 内容太短导致 token 不够触发 Layer 2，用 force=True 强制触发
+    print(f"\n开始调用 maybe_compress (LLM=DeepSeek, force=True)...")
+    compressed = ctx.maybe_compress(msgs, llm, force=True)
+
+    after = estimate_tokens(msgs)
+    print(f"\n压缩后:")
+    print(f"  maybe_compress 返回: {compressed}")
+    print(f"  消息数         : {len(msgs)}")
+    print(f"  estimate_tokens: {after}")
+    print(f"  节省 tokens    : {before} -> {after}  (省了 {before - after})")
+    print(f"  LLM 用量       : prompt={llm.total_prompt_tokens}  completion={llm.total_completion_tokens}")
+    cost = llm.estimated_cost
+    print(f"  LLM 成本       : ${cost:.6f}" if cost else "  LLM 成本       : None")
+
+    print(f"\n压缩后消息结构:")
+    for i, m in enumerate(msgs):
+        content = m.get("content", "")
+        preview = content[:80] if isinstance(content, str) else str(content)[:80]
+        print(f"  [{i}] role={m['role']:9s} content={preview!r}")
+
+    # 断言: 压缩确实发生了
+    assert compressed, "应该触发了压缩"
+    assert after < before, f"压缩后 tokens ({after}) 应小于压缩前 ({before})"
+    # 第一条消息应该是摘要 user
+    assert msgs[0]["role"] == "user"
+    assert "[Context compressed" in msgs[0]["content"] or "[Hard context reset]" in msgs[0]["content"]
+    # 第二条应该是 ACK assistant
+    assert msgs[1]["role"] == "assistant"
 
 
 # --- Session ---

@@ -32,16 +32,26 @@ def _approx_tokens(text: str) -> int:
     cjk = len(_CJK_RE.findall(text))
     rest = len(text) - cjk
     dense = rest > 0 and len(_SYMBOL_RE.findall(text)) / len(text) > 0.25
-    return math.ceil(cjk / 1.5) + int(rest / (2.8 if dense else 3.4))
+    result = math.ceil(cjk / 1.5) + int(rest / (2.8 if dense else 3.4))
+    print(f"    [_approx_tokens] len={len(text)} cjk={cjk} rest={rest} dense={dense} -> {result} tokens")
+    return result
 
 
 def estimate_tokens(messages: list[dict]) -> int:
     total = 0
-    for m in messages:
+    print(f"  [estimate_tokens] 遍历 {len(messages)} 条消息")
+    for i, m in enumerate(messages):
         if isinstance(content := m.get("content"), str) and content:
-            total += _approx_tokens(content)
+            t = _approx_tokens(content)
+            total += t
+            print(f"    [{i}] role={m.get('role')} content_str -> +{t}")
+        elif m.get("content") is not None:
+            print(f"    [{i}] role={m.get('role')} content={type(m.get('content')).__name__} (非字符串,不计入)")
         if m.get("tool_calls"):
-            total += _approx_tokens(str(m["tool_calls"]))
+            t = _approx_tokens(str(m["tool_calls"]))
+            total += t
+            print(f"    [{i}] role={m.get('role')} tool_calls -> +{t}")
+    print(f"  [estimate_tokens] 合计 = {total}")
     return total
 
 
@@ -80,22 +90,42 @@ class ContextManager:
         """Apply compression layers as needed. Returns True if any compression happened."""
         current = estimate_tokens(messages)
         compressed = False
+        print(f"\n[maybe_compress] 开始: max_tokens={self.max_tokens}  messages={len(messages)}  current={current}  force={force}")
+        print(f"[maybe_compress] 阈值: _snip_at={self._snip_at}  _summarize_at={self._summarize_at}  _collapse_at={self._collapse_at}")
 
         # Layer 1: snip verbose tool outputs
-        if (force or current > self._snip_at) and self._snip_tool_outputs(messages):
-            compressed = True
-            current = estimate_tokens(messages)
+        layer1_trigger = force or current > self._snip_at
+        print(f"[maybe_compress] Layer 1 条件: force={force} or current({current}) > _snip_at({self._snip_at}) = {layer1_trigger}")
+        if layer1_trigger:
+            snipped = self._snip_tool_outputs(messages)
+            print(f"[maybe_compress] Layer 1 _snip_tool_outputs 返回: {snipped}")
+            if snipped:
+                compressed = True
+                current = estimate_tokens(messages)
+                print(f"[maybe_compress] Layer 1 触发后: current={current}")
 
         # Layer 2: LLM-powered summarization of old turns
-        if (current > self._summarize_at or (force and len(messages) > 10)) and len(messages) > 10 and self._summarize_old(messages, llm, keep_recent=8):
-            compressed = True
-            current = estimate_tokens(messages)
+        layer2_trigger = current > self._summarize_at or (force and len(messages) > 10)
+        layer2_count = len(messages) > 10
+        print(f"[maybe_compress] Layer 2 条件: current({current}) > _summarize_at({self._summarize_at}) = {current > self._summarize_at}  (force & len>10) = {force and len(messages) > 10}  且 len(messages)={len(messages)} > 10 = {layer2_count}")
+        if layer2_trigger and layer2_count:
+            summarized = self._summarize_old(messages, llm, keep_recent=8)
+            print(f"[maybe_compress] Layer 2 _summarize_old 返回: {summarized}")
+            if summarized:
+                compressed = True
+                current = estimate_tokens(messages)
+                print(f"[maybe_compress] Layer 2 触发后: current={current}  messages={len(messages)}")
 
         # Layer 3: hard collapse - last resort
-        if current > self._collapse_at and len(messages) > 4:
+        layer3_trigger = current > self._collapse_at and len(messages) > 4
+        print(f"[maybe_compress] Layer 3 条件: current({current}) > _collapse_at({self._collapse_at}) = {current > self._collapse_at}  且 len(messages)={len(messages)} > 4 = {len(messages) > 4}")
+        if layer3_trigger:
             self._hard_collapse(messages, llm)
             compressed = True
+            current = estimate_tokens(messages)
+            print(f"[maybe_compress] Layer 3 触发后: current={current}  messages={len(messages)}")
 
+        print(f"[maybe_compress] 结束: compressed={compressed}  current={current}  messages={len(messages)}")
         return compressed
 
     @staticmethod
@@ -105,15 +135,18 @@ class ContextManager:
         This mirrors Claude Code's HISTORY_SNIP which replaces old tool outputs
         with a one-line summary to reclaim context space.
         """
+        print(f"  [_snip_tool_outputs] 进入: 遍历 {len(messages)} 条消息")
         changed = False
-        for m in messages:
+        for i, m in enumerate(messages):
             if m.get("role") != "tool":
                 continue
             content = m.get("content")
             if not isinstance(content, str) or len(content) <= 1500:
+                print(f"    [{i}] tool content len={len(content) if isinstance(content, str) else 'N/A'} <= 1500, 跳过")
                 continue
             lines = content.splitlines()
             if len(lines) <= 6:
+                print(f"    [{i}] tool 行数={len(lines)} <= 6, 跳过")
                 continue
             # keep first 3 + last 3 lines
             snipped = (
@@ -123,6 +156,8 @@ class ContextManager:
             )
             m["content"] = snipped
             changed = True
+            print(f"    [{i}] tool 截断: {len(content)}字符/{len(lines)}行 -> {len(snipped)}字符/{len(snipped.splitlines())}行")
+        print(f"  [_snip_tool_outputs] 返回 changed={changed}")
         return changed
 
     @staticmethod
@@ -134,8 +169,14 @@ class ContextManager:
         message has no preceding tool_calls and OpenAI-compatible APIs reject it.
         """
         split = max(0, len(messages) - keep_recent)
+        print(f"  [_safe_split] 进入: len(messages)={len(messages)}  keep_recent={keep_recent}  初始 split={split}")
+        backtracked = 0
         while split > 0 and messages[split].get("role") == "tool":
+            print(f"    split={split} role={messages[split].get('role')} (tool), 回退")
             split -= 1
+            backtracked += 1
+        final_role = messages[split].get("role") if split < len(messages) else "N/A"
+        print(f"  [_safe_split] 回退 {backtracked} 次 -> split={split}  role={final_role}")
         return split
 
     _SUMMARY_MARKER = "[Context compressed - conversation summary]"
@@ -164,33 +205,47 @@ class ContextManager:
         reasonable. Carry the earlier summary forward verbatim and summarize
         only the turns that arrived since.
         """
+        print(f"    [_split_prior_summary] 进入: messages={len(messages)}")
         if len(messages) >= 2 and messages[0].get("role") == "user":
             head = raw if isinstance(raw := messages[0].get("content"), str) else ""
+            print(f"      head 前80字符: {head!r:.80}")
             for marker in (cls._SUMMARY_MARKER, cls._COLLAPSE_MARKER):
                 if head.startswith(marker):
                     prior = head[len(marker):].lstrip("\n")
                     rest = messages[1:]
+                    print(f"      匹配 marker: {marker!r}")
                     if rest and rest[0].get("role") == "assistant":
                         rest = rest[1:]
+                        print(f"      丢弃 ACK 消息, rest={len(rest)} 条")
+                    print(f"      返回: prior={prior!r:.60}  rest={len(rest)} 条")
                     return prior, rest
+        print(f"      无摘要前缀, 返回 prior='' rest={len(messages)} 条")
         return "", messages
 
     def _summarize_old(self, messages: list[dict], llm: LLM | None,
                        keep_recent: int = 8) -> bool:
         """Layer 2: Summarize old conversation, keep recent messages intact."""
+        print(f"\n  [_summarize_old] 进入: messages={len(messages)}  keep_recent={keep_recent}")
         if len(messages) <= keep_recent:
+            print(f"  [_summarize_old] 消息数 <= keep_recent, 直接返回 False")
             return False
 
         split = self._safe_split(messages, keep_recent)
         old = messages[:split]
         tail = messages[split:]
+        print(f"  [_summarize_old] _safe_split 结果: split={split}  old={len(old)} 条  tail={len(tail)} 条")
+        print(f"  [_summarize_old] tail 起始消息 role={tail[0].get('role') if tail else 'N/A'}")
 
         prior, fresh = self._split_prior_summary(old)
+        print(f"  [_summarize_old] _split_prior_summary: prior={prior!r:.80}  fresh={len(fresh)} 条")
         if prior and not fresh:
+            print(f"  [_summarize_old] 有旧摘要但无新消息, 返回 False (无需再摘要)")
             return False
         summary = self._get_summary(fresh, llm)
+        print(f"  [_summarize_old] _get_summary 结果: {summary!r:.100}")
         if prior:
             summary = f"{prior}\n{summary}"
+            print(f"  [_summarize_old] 拼接旧摘要后: {summary!r:.100}")
 
         messages.clear()
         messages.append({
@@ -202,16 +257,25 @@ class ContextManager:
             "content": self._SUMMARY_ACK,
         })
         messages.extend(tail)
+        print(f"  [_summarize_old] 重建后: messages={len(messages)} 条  (摘要+ACK + {len(tail)} 条 tail)")
+        print(f"  [_summarize_old] 返回 True")
         return True
 
     def _hard_collapse(self, messages: list[dict], llm: LLM | None):
         """Layer 3: Emergency compression. Keep only last 4 messages + summary."""
-        split = self._safe_split(messages, 4 if len(messages) > 4 else 2)
+        print(f"\n  [_hard_collapse] 进入: messages={len(messages)}")
+        keep = 4 if len(messages) > 4 else 2
+        print(f"  [_hard_collapse] keep_recent={keep}")
+        split = self._safe_split(messages, keep)
         tail = messages[split:]
+        print(f"  [_hard_collapse] split={split}  tail={len(tail)} 条")
         prior, fresh = self._split_prior_summary(messages[:split])
+        print(f"  [_hard_collapse] prior={prior!r:.60}  fresh={len(fresh)} 条")
         summary = self._get_summary(fresh, llm) if fresh else ""
+        print(f"  [_hard_collapse] summary={summary!r:.80}")
         if prior:
             summary = f"{prior}\n{summary}" if summary else prior
+            print(f"  [_hard_collapse] 拼接旧摘要: {summary!r:.80}")
 
         messages.clear()
         messages.append({
@@ -223,12 +287,16 @@ class ContextManager:
             "content": self._COLLAPSE_ACK,
         })
         messages.extend(tail)
+        print(f"  [_hard_collapse] 重建后: messages={len(messages)} 条  (摘要+ACK + {len(tail)} 条 tail)")
 
     def _get_summary(self, messages: list[dict], llm: LLM | None) -> str:
         """Generate summary via LLM or fallback to extraction."""
+        print(f"    [_get_summary] 进入: messages={len(messages)}  llm={'有' if llm else 'None'}")
         flat = self._flatten(messages)
+        print(f"    [_get_summary] flat 长度={len(flat)} 字符  前100字符: {flat!r:.100}")
 
         if llm:
+            print(f"    [_get_summary] 走 LLM 摘要路径")
             try:
                 resp = llm.chat(
                     messages=[
@@ -245,13 +313,17 @@ class ContextManager:
                         {"role": "user", "content": flat[:15000]},
                     ],
                 )
+                print(f"    [_get_summary] LLM 返回: {resp.content!r:.1000}")
                 return resp.content
-            except Exception:  # noqa: BLE001, S110
-                # summarization is best-effort; fall back to extraction below
+            except Exception as e:  # noqa: BLE001, S110
+                print(f"    [_get_summary] LLM 失败: {type(e).__name__}: {e}, 走 fallback")
                 pass
 
         # fallback: extract key lines
-        return self._extract_key_info(messages)
+        print(f"    [_get_summary] 走 fallback _extract_key_info")
+        result = self._extract_key_info(messages)
+        print(f"    [_get_summary] fallback 结果: {result!r:.100}")
+        return result
 
     @staticmethod
     def _flatten(messages: list[dict]) -> str:
@@ -285,4 +357,6 @@ class ContextManager:
             parts.append(f"Files touched: {', '.join(sorted(files_seen)[:20])}")
         if errors:
             parts.append(f"Errors seen: {'; '.join(errors[:5])}")
-        return "\n".join(parts) or "(no extractable context)"
+        result = "\n".join(parts) or "(no extractable context)"
+        print(f"      [_extract_key_info] files={len(files_seen)} errors={len(errors)} -> {result!r:.80}")
+        return result
