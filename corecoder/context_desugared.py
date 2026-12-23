@@ -374,11 +374,32 @@ class ContextManager:
 
     def _summarize_old(self, messages: list[dict], llm: "LLM | None",
                        keep_recent: int = 8) -> bool:
-        """Layer 2：把旧对话交给模型写摘要，最近 8 条原样不动。
-
-        对齐文章：「旧对话被替换成一条『这是之前对话的摘要』的 user 消息，
-        外加一条模型『我记下了』的 assistant 回应，然后接上原封不动的近期消息」。
-        keep_recent=8 是有意的——近期对话还热着，是当前任务的工作记忆，压掉它就是丢了当前的上下文。
+        """Layer 2：把旧对话交给模型写摘要，最近 8 条原样不动。8条是当前任务的工作记忆，压掉它就是丢了当前的上下文。
+maybe_compress 触发 (current > _summarize_at 且 len > 10)
+  ↓
+_summarize_old(messages, llm, keep_recent=8)
+  │
+  ├─ 1. _safe_split(messages, 8)
+  │     └─ 回退切割点，确保 tail 第一条不是 tool
+  │     └─ old = messages[:split]  tail = messages[split:]
+  │
+  ├─ 2. _split_prior_summary(old)
+  │     └─ 如果有旧摘要前缀 -> 提取 prior, 丢 ACK, 剩余 = fresh
+  │     └─ 如果没有 -> prior='', fresh=old
+  │
+  ├─ 3. _flatten(fresh)
+  │     └─ 每条消息压成 [role] content 一行纯文本
+  │
+  ├─ 4. _get_summary(fresh, llm)
+  │     ├─ 有 LLM: system prompt + flat[:15000] -> LLM 返回摘要
+  │     └─ 无 LLM: _extract_key_info 正则提取文件路径+error
+  │
+  ├─ 5. 如果有 prior: summary = prior + '\n' + summary
+  │
+  └─ 6. 重写 messages
+        ├─ messages[0] = user: [Context compressed] + summary
+        ├─ messages[1] = assistant: ACK
+        └─ messages[2:] = tail (最近8条)
         """
         if len(messages) <= keep_recent:
             return False
