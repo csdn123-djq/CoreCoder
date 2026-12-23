@@ -58,7 +58,9 @@ def _approx_tokens(text: str) -> int:
     为什么不平摊除以 3？因为「扁平按 3 算会把中文为主的会话读成一半
     大小，压缩触发得太晚」——所以按字符类型分桶，并向上取整。
     """
+    #数出"看起来像中文"的字符个数
     cjk = len(_CJK_RE.findall(text))
+    # 剩下的 = 总长 - 中文
     rest = len(text) - cjk
 
     # 判定是不是「符号密集」：符号占比 > 25% 就按代码的桶来估
@@ -88,6 +90,11 @@ def estimate_tokens(messages: list[dict]) -> int:
 
     遍历每条消息：纯文本 content 按字符估；tool_calls 也按字符串估进去
     （function calling 的 JSON 结构同样占窗口）。
+一个完整轮次的 messages 如下展示： role - content 的格式
+system：字符串	—	永远 1 条，排最前
+user：字符串	—	每轮用户输入
+assistant：	字符串 或 None	tool_calls（调工具时）/ reasoning_content（think 模型时）	LLM 的回答
+tool： 	字符串	tool_call_id（必填，配对用）	每次工具执行完
     """
     total = 0
     for m in messages:
@@ -192,8 +199,8 @@ class ContextManager:
     def maybe_compress(self, messages: list[dict], llm: "LLM | None" = None, *, force: bool = False) -> bool:
         """按窗口使用率从轻到重施加压缩，返回是否发生了任何压缩。
 
-        关键调度逻辑：每压完一层就重新估算 token —— 可能第一层截断完
-        就已经降到安全线以下，后面两层根本不必执行。
+        关键调度逻辑：每压完一层就重新估算 token
+        —— 可能第一层截断完，就已经降到安全线以下，后面两层根本不必执行。
         """
         current = estimate_tokens(messages)
         compressed = False
@@ -205,6 +212,7 @@ class ContextManager:
                 current = estimate_tokens(messages)
 
         # Layer 2: LLM-powered summarization of old turns（调模型，较贵）
+        #or： 两者任意成立一种，即为true：  (force and len(messages) > 10) -> 用户强制压缩 + 消息条数超过 10 条 → 强制触发
         layer2_trigger = current > self._summarize_at or (force and len(messages) > 10)
         if layer2_trigger and len(messages) > 10:
             if self._summarize_old(messages, llm, keep_recent=8):
@@ -222,24 +230,20 @@ class ContextManager:
     def _snip_tool_outputs(messages: list[dict]) -> bool:
         """Layer 1：把超过 1500 字符的 tool 输出截成「头 3 行 + 尾 3 行」。
 
-        对齐文章的核心洞察：「工具输出是有保质期的」——二十轮之前那次
-        grep 吐出来的两百行匹配，当时帮模型定位了代码，但现在已经用完，
-        留着只是白占窗口。把它截成头尾几行，既保留「这里查过一次」的
-        线索，又扔掉绝大部分死重量。
-
         为什么留头尾而不是只截开头？因为命令输出最有用的信息常在两端：
-        开头是在干什么，结尾是结果和报错，中间的过程可以丢。
-        （Claude Code 里这层叫 HISTORY_SNIP，干同一件事。）
+        开头说明：在干什么，，动作的背景是啥
+        结尾说明： 结果和报错，中间的过程可以丢。
         """
         changed = False
         for m in messages:
+            # massage = role + content 组成，role有四种（user，system、tool、assistant）
             if m.get("role") != "tool":
                 continue
 
             content = m.get("content")
             if not isinstance(content, str) or len(content) <= 1500:
                 continue
-
+            # 将多行字符串 content 按照换行符切分
             lines = content.splitlines()
             if len(lines) <= 6:
                 continue
@@ -255,8 +259,9 @@ class ContextManager:
             head = "\n".join(lines[:3])
             tail = "\n".join(lines[-3:])
             total_lines = len(lines)
-            middle = f"\n... ({total_lines} lines, snipped to save context) ...\n"
-            snipped = head + middle + tail
+            # 不是"中间内容"——是插在头尾之间的一行「跳过提示」
+            skip_notice = f"\n... ({total_lines} lines, snipped to save context) ...\n"
+            snipped = head + skip_notice + tail
 
             m["content"] = snipped
             changed = True
@@ -266,21 +271,13 @@ class ContextManager:
     @staticmethod
     def _safe_split(messages: list[dict], keep_recent: int) -> int:
         """计算「保留最近 N 条」的切分点，并保证切分点不会切在 tool 消息上。
-
-        ═══════════════════════════════════════════════════════════════
-        这是整篇最容易咬人的坑：孤儿 tool 消息。
-        ═══════════════════════════════════════════════════════════════
-
-        铁律：一条带 tool_calls 的 assistant 消息，后面必须跟着配对的
-        tool 回复，少一个 OpenAI 兼容 API 都会拒。
-
+        铁律：一条带 tool_calls 的 assistant 消息，后面必须跟着配对的 tool 回复，少一个 OpenAI 兼容 API 都会拒。
         如果切分点恰好落在一条 tool 回复上：尾巴以 tool 开头，而产生它的
         那条 assistant(tool_calls) 被切到前面压进摘要里没了 → 这条 tool
         回复成了孤儿，前面找不到对应 tool_calls → 下次请求 API 当场拒绝。
 
-        解法：切分点往前退，直到边界那条消息不再是 tool。就这么一个
-        while 循环，短得不能再短；但少了它，压缩就是定时炸弹——平时不响，
-        偏在长对话、窗口吃紧、最不该出事的时候炸。
+        解法：切分点往前退，直到边界那条消息不再是 tool。就这么一个while 循环，短得不能再短；
+        但少了它，压缩就是定时炸弹——平时不响，偏在长对话、窗口吃紧、最不该出事的时候炸。
 
         这种 bug 有一切「隐蔽 bug」的特征：依赖跨越多条消息的不变式，
         平时不触发，只在「切分点恰好落在工具调用中间」才暴露。
@@ -292,7 +289,7 @@ class ContextManager:
         else:
             split = candidate
 
-        # 边界落在 tool 消息上 → 往前退，直到不再是 tool
+        # 边界落在 tool 消息上 → 往前退，直到不再是 tool，确保 assistant + tool 时刻保持前后连贯
         while split > 0 and messages[split].get("role") == "tool":
             split -= 1
 
@@ -391,7 +388,9 @@ class ContextManager:
 
         # 走 _safe_split 而不是直接切 —— 防止切出孤儿 tool 消息
         split = self._safe_split(messages, keep_recent)
+#       `[:split]` = 从开头到  split（不含） 。
         old = messages[:split]
+        #：`[split:]` = 从plit（含）到末尾 。
         tail = messages[split:]
 
         # 把「上一次的旧摘要」拆出来，避免摘要套摘要丢细节
