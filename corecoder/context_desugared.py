@@ -341,11 +341,9 @@ class ContextManager:
 
     @classmethod
     def _split_prior_summary(cls, messages: list[dict]) -> tuple[str, list[dict]]:
-        """把「本管理器之前写的旧摘要」从消息列表里拆出来。
-
-        为什么？因为「对摘要再做摘要」会逐次丢失细节：压过几次之后，
-        早期的事实就没了，尽管每一步看起来都合理。所以策略是：把旧
-        摘要原样带到下一次摘要里，只对摘要之后新来的对话做摘要。
+        """看 messages 第一条是不是我们之前写的摘要 （以 MARKER 开头）。
+- 是 → 剥掉 MARKER 取出旧摘要正文（`prior` ），扔掉紧跟的 ACK，剩下的（`rest` ）才是新对话。下次压缩时，`prior` 原文保留，只对`rest` 写新摘要。
+- 不是 → 返回空，全部当新对话处理。
         """
         if len(messages) < 2:
             return "", messages
@@ -379,9 +377,8 @@ class ContextManager:
         """Layer 2：把旧对话交给模型写摘要，最近 8 条原样不动。
 
         对齐文章：「旧对话被替换成一条『这是之前对话的摘要』的 user 消息，
-        外加一条模型『我记下了』的 assistant 回应，然后接上原封不动的近期
-        消息」。keep_recent=8 是有意的——近期对话还热着，是当前任务的
-        工作记忆，压掉它就是丢了眼下的上下文。
+        外加一条模型『我记下了』的 assistant 回应，然后接上原封不动的近期消息」。
+        keep_recent=8 是有意的——近期对话还热着，是当前任务的工作记忆，压掉它就是丢了当前的上下文。
         """
         if len(messages) <= keep_recent:
             return False
@@ -421,10 +418,6 @@ class ContextManager:
 
     def _hard_collapse(self, messages: list[dict], llm: "LLM | None"):
         """Layer 3：急刹车。只保留最后几条消息 + 一个摘要，其余全部折叠。
-
-        对齐文章：「这层很少触发，它存在的意义是『万一前两层都不够，
-        至少别让 agent 直接撞墙死掉』——宁可丢掉较多上下文，也要让
-        会话活下去」。
         """
         # 原版: split = self._safe_split(messages, 4 if len(messages) > 4 else 2)
         if len(messages) > 4:
@@ -490,9 +483,6 @@ class ContextManager:
                 )
                 return resp.content
             except Exception:  # noqa: BLE001, S110
-                # 优雅降级：摘要调用失败也不能拖垮整个会话，落到下面的
-                # 正则提取 —— 「宁可给个糙摘要，也不让压缩这一步把整个
-                # 会话拖垮」
                 pass
 
         # fallback: extract key lines
@@ -500,7 +490,10 @@ class ContextManager:
 
     @staticmethod
     def _flatten(messages: list[dict]) -> str:
-        """把消息列表压成一行一条的纯文本，喂给 LLM 写摘要用。"""
+        """把消息列表压成一行一条的纯文本，喂给 LLM 写摘要用。
+把 messages 列表 每行压成一条`[role] 文本` ，跳过 content 为 None 的（发起 tool_calls 的），每条截到 400 字，最后用换行拼起来。
+        目的是给"写摘要的 LLM"喂一段 好读的纯文本对话 ，而不是结构化 JSON。
+        """
         parts = []
         for m in messages:
             # 原版: role = m.get("role", "?")
@@ -519,8 +512,7 @@ class ContextManager:
     @staticmethod
     def _extract_key_info(messages: list[dict]) -> str:
         """无 LLM 时的兜底摘要：用正则抽出文件路径和带 error 的行。
-
-        对齐文章：「又是优雅降级」——没有可用模型（或摘要调用失败）时，
+        没有可用模型（或摘要调用失败）时，
         至少把「碰过哪些文件、见过哪些错误」这些最关键的骨架留下。
         """
         files_seen = set()
