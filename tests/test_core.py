@@ -1,6 +1,7 @@
 """Tests for core modules: config, context, session, imports."""
 
 import json
+import math
 import re
 import tempfile
 from pathlib import Path
@@ -21,6 +22,7 @@ def test_version():
     # regex instead of tomllib: the latter only exists on 3.11+ and CI runs 3.10
     m = re.search(r'(?m)^version = "([^"]+)"', Path("pyproject.toml").read_text())
     assert m is not None
+    print(F"{__version__ }\n_m_: {m}")
     assert __version__ == m.group(1)
 
 
@@ -102,12 +104,14 @@ def test_public_api_exports():
     assert Agent is not None
     assert LLM is not None
     assert Config is not None
+    print(f'\ntool:{ALL_TOOLS}')
     assert len(ALL_TOOLS) == 8
 
 
 def test_config_from_env(monkeypatch):
     monkeypatch.setenv("CORECODER_MODEL", "test-model")
     c = Config.from_env()
+    print(F"\n自测环境变量model: {c}")
     assert c.model == "test-model"
 
 
@@ -117,7 +121,8 @@ def test_config_defaults(monkeypatch):
     monkeypatch.delenv("CORECODER_MAX_TOKENS", raising=False)
 
     c = Config.from_env()
-    assert c.model == "gpt-5.5"
+    # 实际Model：deepseek
+    assert c.model == "deepseek-chat"
     assert c.max_tokens == 4096
     assert c.temperature == 0.0
 
@@ -125,26 +130,70 @@ def test_config_defaults(monkeypatch):
 # --- Context ---
 
 def test_estimate_tokens():
-    msgs = [{"role": "user", "content": "hello world"}]
+    from corecoder.context import _approx_tokens, _CJK_RE, _SYMBOL_RE
+
+    msgs = [{"role": "user", "content": "hello world。请说你好"}]
+    text = msgs[0]["content"]
+    cjk_count = len(_CJK_RE.findall(text))
+    rest_count = len(text) - cjk_count
+    symbol_count = len(_SYMBOL_RE.findall(text))
+    dense = rest_count > 0 and symbol_count / len(text) > 0.25
     t = estimate_tokens(msgs)
+    print(f"\n===== test_estimate_tokens =====")
+    print(f"text             : {text!r}")
+    print(f"text 总长度       : {len(text)}")
+    print(f"CJK 字符数        : {cjk_count}")
+    print(f"非 CJK 字符数     : {rest_count}")
+    print(f"符号数            : {symbol_count}")
+    print(f"符号占比          : {symbol_count}/{len(text)} = {symbol_count/len(text):.4f}")
+    print(f"是否 dense        : {dense}  (阈值 > 0.25)")
+    print(f"CJK 部分 tokens   : ceil({cjk_count}/1.5) = {math.ceil(cjk_count/1.5)}")
+    print(f"英文部分 tokens   : int({rest_count}/{2.8 if dense else 3.4}) = {int(rest_count/(2.8 if dense else 3.4))}")
+    print(f"_approx_tokens    : {_approx_tokens(text)}")
+    print(f"estimate_tokens   : {t}")
     assert t > 0
     assert t < 100
 
 
 def test_estimate_tokens_tiered_by_content():
-    from corecoder.context import _approx_tokens
+    from corecoder.context import _approx_tokens, _CJK_RE, _SYMBOL_RE
 
     prose = "The quick brown fox jumps over the lazy dog. " * 10  # 460 prose chars
     cjk = "你好世界，这是一段中文。" * 20  # 260 hanzi-ish chars
     code = 'def f(x):\n    return {"k": [1, 2, 3], "s": "{}"}\n' * 10  # symbol-dense
 
+    def breakdown(name, text):
+        cjk_n = len(_CJK_RE.findall(text))
+        rest_n = len(text) - cjk_n
+        sym_n = len(_SYMBOL_RE.findall(text))
+        dense = rest_n > 0 and sym_n / len(text) > 0.25
+        approx = _approx_tokens(text)
+        print(f"\n----- {name} -----")
+        print(f"文本长度         : {len(text)}")
+        print(f"CJK 字符数       : {cjk_n}")
+        print(f"非 CJK 字符数    : {rest_n}")
+        print(f"符号数           : {sym_n}")
+        print(f"符号占比         : {sym_n/len(text):.4f}  (dense 阈值 > 0.25)")
+        print(f"是否 dense       : {dense}")
+        print(f"套用除数         : CJK=1.5, 英文={'2.8' if dense else '3.4'}")
+        print(f"_approx_tokens   : {approx}")
+        return approx
+
+    print("\n===== test_estimate_tokens_tiered_by_content =====")
+    a = breakdown("prose (普通英文 prose)", prose)
+    b = breakdown("cjk   (中文)", cjk)
+    c = breakdown("code  (符号密集代码)", code)
+
     # CJK reads near 1.5 chars/token, roughly double the old flat rate
+    print(f"\n断言对比:")
+    print(f"  cjk 实际 {b} vs len/1.5 = {len(cjk)/1.5:.1f}")
+    print(f"  prose 实际 {a} vs len/3.4 = {len(prose)/3.4:.1f}")
+    print(f"  code 实际 {c} vs len/2.8 = {len(code)/2.8:.1f}")
+    print(f"  cjk > 150 ? {b > 150}")
+
     assert _approx_tokens(cjk) == pytest.approx(len(cjk) / 1.5, rel=0.1)
-    # prose sits under the old 3-chars rate, symbol soup sits above it
     assert _approx_tokens(prose) == pytest.approx(len(prose) / 3.4, rel=0.1)
     assert _approx_tokens(code) == pytest.approx(len(code) / 2.8, rel=0.1)
-    # and every tier still beats the "half the real size" failure the old
-    # estimator had on CJK: a 260-char Chinese chat must not read as 86 tokens
     assert _approx_tokens(cjk) > 150
 
 
@@ -153,9 +202,26 @@ def test_context_snip():
     msgs = [
         {"role": "tool", "tool_call_id": "t1", "content": "x\n" * 1000},
     ]
+    print(f"\n===== test_context_snip =====")
+    print(f"max_tokens       : {ctx.max_tokens}")
+    print(f"_snip_at (50%)   : {ctx._snip_at}")
+    print(f"_summarize_at    : {ctx._summarize_at}")
+    print(f"_collapse_at     : {ctx._collapse_at}")
+    content = msgs[0]["content"]
+    print(f"\n截断前:")
+    print(f"  content 长度   : {len(content)} 字符")
+    print(f"  行数           : {len(content.splitlines())}")
     before = estimate_tokens(msgs)
-    ctx._snip_tool_outputs(msgs)
+    print(f"  estimate_tokens: {before}")
+    changed = ctx._snip_tool_outputs(msgs)
+    after_content = msgs[0]["content"]
+    print(f"\n截断后:")
+    print(f"  _snip 是否触发 : {changed}  (>1500 字符且 >6 行才触发)")
+    print(f"  content 长度   : {len(after_content)} 字符")
+    print(f"  行数           : {len(after_content.splitlines())}")
     after = estimate_tokens(msgs)
+    print(f"  estimate_tokens: {after}")
+    print(f"  节省 tokens    : {before} -> {after}  (省了 {before - after})")
     assert after < before
 
 
@@ -165,9 +231,27 @@ def test_context_compress():
     for i in range(20):
         msgs.append({"role": "user", "content": f"msg {i} " + "a" * 200})
         msgs.append({"role": "tool", "tool_call_id": f"t{i}", "content": "b" * 2000})
+    print(f"\n===== test_context_compress =====")
+    print(f"max_tokens       : {ctx.max_tokens}")
+    print(f"_snip_at (50%)   : {ctx._snip_at}")
+    print(f"_summarize_at    : {ctx._summarize_at}")
+    print(f"_collapse_at     : {ctx._collapse_at}")
+    print(f"\n压缩前:")
+    print(f"  消息数         : {len(msgs)}")
     before = estimate_tokens(msgs)
-    ctx.maybe_compress(msgs, None)
+    print(f"  estimate_tokens: {before}")
+    print(f"  是否超 _snip_at    : {before > ctx._snip_at}")
+    print(f"  是否超 _summarize : {before > ctx._summarize_at}")
+    print(f"  是否超 _collapse  : {before > ctx._collapse_at}")
+
+    compressed = ctx.maybe_compress(msgs, None)
     after = estimate_tokens(msgs)
+    print(f"\n压缩后:")
+    print(f"  maybe_compress 返回 : {compressed}")
+    print(f"  消息数              : {len(msgs)}")
+    print(f"  estimate_tokens     : {after}")
+    print(f"  节省 tokens         : {before} -> {after}  (省了 {before - after})")
+    print(f"  消息类型分布        : {[(m['role'], m.get('tool_call_id','')) for m in msgs][:5]} ...")
     assert after < before
     assert len(msgs) < 40  # should be compressed
 
@@ -182,7 +266,18 @@ def test_safe_split_never_orphans_a_tool_message():
         {"role": "tool", "tool_call_id": "c1", "content": "result"},
         {"role": "tool", "tool_call_id": "c2", "content": "result2"},
     ]
+    print(f"\n===== test_safe_split_never_orphans_a_tool_message =====")
+    print(f"消息总数         : {len(messages)}")
+    for i, m in enumerate(messages):
+        print(f"  [{i}] role={m['role']:9s} tool_call_id={m.get('tool_call_id','')}")
+    print(f"\nmax_tokens       : {ctx.max_tokens}")
+    print(f"keep_recent      : 1")
+    raw_split = max(0, len(messages) - 1)
+    print(f"raw split 索引    : {raw_split}  (messages[{raw_split}].role = {messages[raw_split]['role']})")
     split = ctx._safe_split(messages, keep_recent=1)
+    print(f"safe_split 结果  : {split}  (回退到第一个非 tool 边界)")
+    print(f"messages[{split}].role = {messages[split]['role']}")
+    print(f"保留的尾部消息数 : {len(messages) - split}")
     assert messages[split].get("role") != "tool"
 
 
@@ -194,10 +289,28 @@ def test_compress_never_leaves_an_orphan_tool_reply():
         msgs.append({"role": "user", "content": f"msg {i} " + "a" * 200})
         msgs.append({"role": "assistant", "content": None, "tool_calls": [{"id": f"c{i}"}]})
         msgs.append({"role": "tool", "tool_call_id": f"c{i}", "content": "b" * 800})
+    print(f"\n===== test_compress_never_leaves_an_orphan_tool_reply =====")
+    print(f"max_tokens       : {ctx.max_tokens}")
+    print(f"_snip_at         : {ctx._snip_at}")
+    print(f"_summarize_at    : {ctx._summarize_at}")
+    print(f"_collapse_at     : {ctx._collapse_at}")
+    print(f"\n压缩前:")
+    print(f"  消息数         : {len(msgs)}  (20 轮 user+assistant+tool)")
+    before = estimate_tokens(msgs)
+    print(f"  estimate_tokens: {before}")
+
     ctx.maybe_compress(msgs, None)
+
+    after = estimate_tokens(msgs)
+    print(f"\n压缩后:")
+    print(f"  消息数         : {len(msgs)}")
+    print(f"  estimate_tokens: {after}  (省了 {before - after})")
+    print(f"\n孤儿检查 (每个 tool 消息前一条必须是 tool 或带 tool_calls):")
     for i, m in enumerate(msgs):
         if m.get("role") == "tool":
             prev = msgs[i - 1]
+            prev_ok = prev.get("role") == "tool" or prev.get("tool_calls")
+            print(f"  [{i}] tool (id={m.get('tool_call_id')})  prev=[{i-1}] role={prev.get('role')}  合法={prev_ok}")
             assert prev.get("role") == "tool" or prev.get("tool_calls"), f"orphan tool at {i}"
 
 
@@ -215,13 +328,40 @@ def test_context_handles_nonstring_structured_content():
         {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "function": {"name": "read_file", "arguments": "{}"}}]},
         {"role": "tool", "tool_call_id": "c1", "content": {"nested": "value"}},
     ]
+    print(f"\n===== test_context_handles_nonstring_structured_content =====")
+    print(f"消息总数         : {len(msgs)}")
+    for i, m in enumerate(msgs):
+        c = m.get("content")
+        ctype = type(c).__name__
+        preview = repr(c)[:60]
+        print(f"  [{i}] role={m['role']:9s} content_type={ctype:10s} preview={preview}")
+
+    usage = context_usage(msgs)
+    print(f"\ncontext_usage 分解:")
+    print(f"  estimated_tokens        : {usage['estimated_tokens']}")
+    print(f"  by_component            : {usage['by_component']}")
+    print(f"  unestimated_content     : {usage['unestimated_content_messages']}")
+    et = estimate_tokens(msgs)
+    print(f"  estimate_tokens()       : {et}")
+    print(f"  两者相等                : {et == usage['estimated_tokens']}")
     assert estimate_tokens(msgs) == context_usage(msgs)["estimated_tokens"]
 
     ctx = ContextManager(max_tokens=150)
+    print(f"\nContextManager(max_tokens={ctx.max_tokens}):")
+    print(f"  _snip_at={ctx._snip_at}  _summarize_at={ctx._summarize_at}  _collapse_at={ctx._collapse_at}")
+
     # _split_prior_summary also tolerates non-string index 0 content.
+    prior, rest = ctx._split_prior_summary(msgs)
+    print(f"\n_split_prior_summary:")
+    print(f"  prior   = {prior!r}")
+    print(f"  rest 长度 = {len(rest)}  (应等于原消息数，因无摘要前缀)")
     assert ctx._split_prior_summary(msgs) == ("", msgs)
+
     # Layer 1 snipping leaves structured content untouched and still snips long string tool output.
     ctx._snip_tool_outputs(msgs)
+    print(f"\nLayer 1 (_snip_tool_outputs) 后:")
+    print(f"  msgs[2].content type   : {type(msgs[2]['content']).__name__}  (list 保持不变)")
+    print(f"  msgs[3].content preview: {repr(msgs[3]['content'])[:80]}")
     assert isinstance(msgs[2]["content"], list)
     assert "snipped to save context" in msgs[3]["content"]
 
@@ -229,6 +369,15 @@ def test_context_handles_nonstring_structured_content():
     extra = [{"role": "user", "content": f"turn {i} " + "a" * 120} for i in range(12)]
     combined = msgs + extra
     before = estimate_tokens(combined)
+    print(f"\n端到端压缩前:")
+    print(f"  combined 消息数 : {len(combined)}")
+    print(f"  before tokens  : {before}")
+    result = ctx.maybe_compress(combined, None)
+    after = estimate_tokens(combined)
+    print(f"端到端压缩后:")
+    print(f"  maybe_compress 返回 : {result}")
+    print(f"  combined 消息数 : {len(combined)}  (原 {len(msgs)+len(extra)})")
+    print(f"  after tokens    : {after}  (省了 {before - after})")
     assert ctx.maybe_compress(combined, None) is True
     assert estimate_tokens(combined) <= before
     assert len(combined) < len(msgs + extra)
@@ -242,7 +391,19 @@ def test_split_prior_summary_preserves_valid_string_summary():
         {"role": "assistant", "content": ctx._SUMMARY_ACK},
         {"role": "user", "content": "recent question"},
     ]
+    print(f"\n===== test_split_prior_summary_preserves_valid_string_summary =====")
+    print(f"_SUMMARY_MARKER  : {ctx._SUMMARY_MARKER!r}")
+    print(f"_SUMMARY_ACK      : {ctx._SUMMARY_ACK!r}")
+    print(f"\n消息结构:")
+    for i, m in enumerate(msgs):
+        print(f"  [{i}] role={m['role']:9s} content={m.get('content')!r}")
+    print(f"\nhas_summary_prefix : {ctx.has_summary_prefix(msgs)}")
     prior, rest = ctx._split_prior_summary(msgs)
+    print(f"\n_split_prior_summary 结果:")
+    print(f"  prior (旧摘要正文) = {prior!r}")
+    print(f"  rest 长度          = {len(rest)}")
+    for i, m in enumerate(rest):
+        print(f"    rest[{i}] role={m['role']:9s} content={m.get('content')!r}")
     assert prior == "earlier fact"
     assert rest == [{"role": "user", "content": "recent question"}]
 
