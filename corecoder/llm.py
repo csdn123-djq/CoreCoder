@@ -185,19 +185,24 @@ class LLM:
     def _check_budget(self):
         budget = getattr(self, "max_cost_usd", None)
         if budget is None:
+            print(f"  [LLM._check_budget] 无预算限制, 放行")
             return
         cost = self.estimated_cost
         if cost is None:
             if self.total_prompt_tokens or self.total_completion_tokens:
+                print(f"  [LLM._check_budget] 有 usage 但无定价, 抛 BudgetExceededError")
                 raise BudgetExceededError(
                     f"Estimated-cost budget ${budget:.6f} cannot be checked because pricing "
                     "is missing for recorded model usage; add the model to pricing.json."
                 )
+            print(f"  [LLM._check_budget] 无 usage, 放行")
             return
         if cost >= budget:
+            print(f"  [LLM._check_budget] cost=${cost:.6f} >= budget=${budget:.6f}, 阻断")
             raise BudgetExceededError(
                 f"Estimated cost ${cost:.6f} has reached the budget ${budget:.6f}; no further model calls are allowed."
             )
+        print(f"  [LLM._check_budget] cost=${cost:.6f} < budget=${budget:.6f}, 放行")
 
     @staticmethod
     def _is_transient_error(exc: Exception) -> bool:
@@ -251,8 +256,10 @@ class LLM:
         their thinking protocols require it in the following request.
         """
         models = (self.model, *(m for m in self.fallback_models if m != self.model))
+        print(f"\n  [LLM._chat] 模型链: {models}  消息数={len(messages)}  tools={'有' if tools else '无'}")
         last_err = None
         for model_index, model in enumerate(models):
+            print(f"  [LLM._chat] --- 尝试模型 [{model_index}] {model} ---")
             params: dict = {
                 "model": model,
                 "messages": messages,
@@ -265,45 +272,61 @@ class LLM:
 
             try:
                 stream = self._create_stream(params)
+                print(f"  [LLM._chat] 流创建成功")
             except Exception as e:
                 # Fallback is only for a request that never started streaming.
                 # A 400 or an exhausted mid-stream retry must not be hidden by
                 # replaying already visible output through another model.
                 if model_index + 1 < len(models) and self._is_transient_error(e):
+                    print(f"  [LLM._chat] 流创建失败: {type(e).__name__}: {e}  (可恢复, 切下一模型)")
                     last_err = e
                     continue
+                print(f"  [LLM._chat] 流创建失败: {type(e).__name__}: {e}  (不可恢复, 抛异常)")
                 raise
 
             if model_index and getattr(self, "on_fallback", None):
+                print(f"  [LLM._chat] 触发 fallback 回调 -> {model}")
                 self.on_fallback(model)
             for attempt in range(3):
                 try:
+                    print(f"  [LLM._chat] drain 尝试 [{attempt+1}/3]")
                     return self._drain(stream, on_token, on_reasoning, model=model)
                 except (RateLimitError, APITimeoutError, APIConnectionError) as e:
+                    print(f"  [LLM._chat] drain 失败: {type(e).__name__}: {e}")
                     last_err = e
                 except APIError as e:
                     # retry 5xx mid-stream drops but not 4xx
                     status_code = getattr(e, "status_code", None)
                     if not status_code or status_code < 500:
+                        print(f"  [LLM._chat] drain 失败: {type(e).__name__} status={status_code} (4xx, 不重试)")
                         raise
+                    print(f"  [LLM._chat] drain 失败: {type(e).__name__} status={status_code} (5xx, 重试)")
                     last_err = e
                 # Nothing has been executed yet, so re-issuing this same model's
                 # request is safe. Create-time retries stay in _call_with_retry.
                 if attempt < 2:
-                    time.sleep(2**attempt)
+                    wait = 2**attempt
+                    print(f"  [LLM._chat] 等待 {wait}s 后重建流")
+                    time.sleep(wait)
                     stream = self._create_stream(params)
+                    print(f"  [LLM._chat] 流重建成功")
+            print(f"  [LLM._chat] 模型 {model} 3 次尝试全部失败")
             raise last_err
+        print(f"  [LLM._chat] 所有模型都失败")
         raise last_err
 
     def _drain(self, stream, on_token, on_reasoning, model: str | None = None) -> LLMResponse:
         """Consume one stream into an LLMResponse."""
+        print(f"  [LLM._drain] 进入: model={model}")
         content_parts: list[str] = []
         reasoning_parts: list[str] | None = None
         tc_map: dict[int, dict] = {}  # index -> {id, name, arguments_str}
         prompt_tok = 0
         completion_tok = 0
+        chunk_count = 0
 
         for chunk in stream:
+            chunk_count += 1
             # usage info comes in the final chunk; getattr-style reads stay safe
             # across OpenAI SDK objects and litellm's provider-varying shapes
             usage = getattr(chunk, "usage", None)
@@ -312,6 +335,7 @@ class LLM:
                 # running totals below don't blow up on int + None
                 prompt_tok = getattr(usage, "prompt_tokens", 0) or 0
                 completion_tok = getattr(usage, "completion_tokens", 0) or 0
+                print(f"  [LLM._drain] chunk #{chunk_count} usage: prompt={prompt_tok} completion={completion_tok}")
 
             if not getattr(chunk, "choices", None):
                 continue
@@ -325,6 +349,7 @@ class LLM:
             if reasoning_content is not None:
                 if reasoning_parts is None:
                     reasoning_parts = []
+                    print(f"  [LLM._drain] chunk #{chunk_count} 开始接收 reasoning_content")
                 reasoning_parts.append(reasoning_content)
             reasoning = reasoning_content or getattr(delta, "reasoning", None)
             if reasoning and on_reasoning:
@@ -342,13 +367,17 @@ class LLM:
                     idx = tc_delta.index
                     if idx not in tc_map:
                         tc_map[idx] = {"id": "", "name": "", "args": ""}
+                        print(f"  [LLM._drain] chunk #{chunk_count} 新 tool_call idx={idx}")
                     if tc_delta.id:
                         tc_map[idx]["id"] = tc_delta.id
+                        print(f"  [LLM._drain] chunk #{chunk_count} idx={idx} id={tc_delta.id}")
                     if tc_delta.function:
                         if tc_delta.function.name:
                             tc_map[idx]["name"] = tc_delta.function.name
+                            print(f"  [LLM._drain] chunk #{chunk_count} idx={idx} name={tc_delta.function.name}")
                         if tc_delta.function.arguments:
                             tc_map[idx]["args"] += tc_delta.function.arguments
+                            print(f"  [LLM._drain] chunk #{chunk_count} idx={idx} args_len={len(tc_delta.function.arguments)} (累计={len(tc_map[idx]['args'])})")
 
         # parse accumulated tool calls
         parsed: list[ToolCall] = []
@@ -357,6 +386,7 @@ class LLM:
             try:
                 args = json.loads(raw["args"])
             except (json.JSONDecodeError, KeyError):
+                print(f"  [LLM._drain] idx={idx} args JSON 解析失败, 用空 dict")
                 args = {}
             parsed.append(ToolCall(id=raw["id"], name=raw["name"], arguments=args))
 
@@ -368,7 +398,7 @@ class LLM:
                 usage[0] += prompt_tok
                 usage[1] += completion_tok
 
-        return LLMResponse(
+        result = LLMResponse(
             content="".join(content_parts),
             tool_calls=parsed,
             prompt_tokens=prompt_tok,
@@ -377,6 +407,8 @@ class LLM:
                 "".join(reasoning_parts) if reasoning_parts is not None else None
             ),
         )
+        print(f"  [LLM._drain] 结束: chunks={chunk_count} content={len(result.content)}字  tool_calls={len(parsed)}  prompt={prompt_tok}  completion={completion_tok}")
+        return result
 
     def _call_with_retry(self, params: dict, max_retries: int = 3):
         """Retry on transient errors with exponential backoff."""

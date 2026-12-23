@@ -26,15 +26,45 @@ _SYMBOL_RE = re.compile(r"[^\w\s]")
 
 
 def _approx_tokens(text: str) -> int:
-    """Rough token count: CJK ~1.5 chars/token, symbol-dense code ~2.8,
-    other prose ~3.4. Flat 3-chars counting reads a Chinese-heavy session at
-    half its real size, so compression would trigger too late; round up."""
+    """粗略估算 token 数。
+
+    对齐文章观点：「它不准，真要准得上 tokenizer。但压缩判断要的不是
+    精确值，是『现在大概到几成了』这个量级感」——在「够用就好」和
+    「精确但重」之间，明确选了前者：零依赖、零开销。
+
+    分桶系数（每多少字符约等于 1 个 token）：
+      CJK 中文      ~1.5 字符/token   （中文一字一 token，最费）
+      符号密集代码  ~2.8 字符/token   （代码里符号多，按代码估）
+      其他英文散文  ~3.4 字符/token   （英文大约 3-4 字符一 token）
+
+    为什么不平摊除以 3？因为「扁平按 3 算会把中文为主的会话读成一半
+    大小，压缩触发得太晚」——所以按字符类型分桶，并向上取整。
+    """
+    #数出"看起来像中文"的字符个数
     cjk = len(_CJK_RE.findall(text))
+    # 剩下的 = 总长 - 中文
     rest = len(text) - cjk
-    dense = rest > 0 and len(_SYMBOL_RE.findall(text)) / len(text) > 0.25
-    result = math.ceil(cjk / 1.5) + int(rest / (2.8 if dense else 3.4))
-    print(f"    [_approx_tokens] len={len(text)} cjk={cjk} rest={rest} dense={dense} -> {result} tokens")
-    return result
+
+    # 判定是不是「符号密集」：符号占比 > 25% 就按代码的桶来估
+    # 原版: dense = rest > 0 and len(_SYMBOL_RE.findall(text)) / len(text) > 0.25
+    # 去糖:
+    if rest > 0:
+        symbol_count = len(_SYMBOL_RE.findall(text))
+        ratio = symbol_count / len(text)
+        dense = ratio > 0.25
+    else:
+        dense = False
+
+    # 原版: return math.ceil(cjk / 1.5) + int(rest / (2.8 if dense else 3.4))
+    # 去糖:
+    cjk_part = math.ceil(cjk / 1.5)
+
+    if dense:
+        rest_part = int(rest / 2.8)
+    else:
+        rest_part = int(rest / 3.4)
+    print(f"  [_approx_tokens] 符号占比 > 25% : {dense} ,中文Tokens :{cjk_part},剩下部分的Token: {rest_part}")
+    return cjk_part + rest_part
 
 
 def estimate_tokens(messages: list[dict]) -> int:
@@ -44,13 +74,13 @@ def estimate_tokens(messages: list[dict]) -> int:
         if isinstance(content := m.get("content"), str) and content:
             t = _approx_tokens(content)
             total += t
-            print(f"    [{i}] role={m.get('role')} content_str -> +{t}")
+            print(f"    [{i}] role={m.get('role')} content_str ->Token需要：{t}")
         elif m.get("content") is not None:
             print(f"    [{i}] role={m.get('role')} content={type(m.get('content')).__name__} (非字符串,不计入)")
         if m.get("tool_calls"):
             t = _approx_tokens(str(m["tool_calls"]))
             total += t
-            print(f"    [{i}] role={m.get('role')} tool_calls -> +{t}")
+            print(f"    [{i}] role={m.get('role')} tool_calls ->Token需要：{t}")
     print(f"  [estimate_tokens] 合计 = {total}")
     return total
 

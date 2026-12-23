@@ -72,16 +72,24 @@ class Agent:
 
     def chat(self, user_input: str, on_token=None, on_tool=None, on_reasoning=None) -> str:
         """Process one user message. May involve multiple LLM/tool rounds."""
+        print(f"\n{'='*60}")
+        print(f"[Agent.chat] 开始处理用户输入: {user_input!r:.80}")
+        print(f"[Agent.chat] plan_mode={self.plan_mode}  max_rounds={self.max_rounds}  当前消息数={len(self.messages)}")
         #将用户的input追加到 历史对话中
         self.messages.append({"role": "user", "content": user_input})
+        print(f"[Agent.chat] 追加 user 消息后: {len(self.messages)} 条")
         # 窗口快 满时 ，上下文执行压缩的动作
+        print(f"[Agent.chat] --- 循环前压缩 ---")
         self.context.maybe_compress(self.messages, self.llm)
+        print(f"[Agent.chat] 循环前压缩后: {len(self.messages)} 条")
         """
         1.  核心代码!!: Agent = 执行器，LLM = 决策指挥中心
-        2. LLM 给工具 → Agent 执行 → 把结果塞回历史 → 再问 LLM
-        3. LLM 不给工具 → Agent 直接 return
+        2. LLM 给工具 -> Agent 执行 -> 把结果塞回历史 -> 再问 LLM
+        3. LLM 不给工具 -> Agent 直接 return
         """
-        for _ in range(self.max_rounds):
+        for round_num in range(self.max_rounds):
+            print(f"\n{'─'*50}")
+            print(f"[Agent.chat] === 第 {round_num+1}/{self.max_rounds} 轮 ===")
             resp = self.llm.chat(
                 messages=self._full_messages(),
                 tools=self._tool_schemas(),
@@ -91,48 +99,68 @@ class Agent:
 
             # no tool calls -> LLM is done, return text
             if not resp.tool_calls:
+                print(f"[Agent.chat] LLM 无 tool_calls, 返回文本")
+                print(f"[Agent.chat]   content: {resp.content!r:.100}")
+                print(f"[Agent.chat]   prompt_tokens={resp.prompt_tokens}  completion_tokens={resp.completion_tokens}")
                 self.messages.append(resp.message)
+                print(f"[Agent.chat] 结束, 返回 content (消息数={len(self.messages)})")
                 return resp.content
 
             # tool calls -> execute (parallel when multiple, like Claude Code's
             # StreamingToolExecutor which runs independent tools concurrently)
+            print(f"[Agent.chat] LLM 返回 {len(resp.tool_calls)} 个 tool_calls:")
+            for i, tc in enumerate(resp.tool_calls):
+                print(f"  [{i}] id={tc.id}  name={tc.name}  args={tc.arguments}")
             self.messages.append(resp.message)
+            print(f"[Agent.chat] 追加 assistant 消息后: {len(self.messages)} 条")
 
             try:
                 if len(resp.tool_calls) == 1:
                     tc = resp.tool_calls[0]
+                    print(f"[Agent.chat] --- 单工具执行: {tc.name} ---")
                     if on_tool:
                         on_tool(tc.name, tc.arguments)
                         #对tool进行前置处理，为错则直接中断
                     result = self._pre_hooks(tc) or self._permit(tc)
                     if result is None:
-                        # 代表着真正的执行 tool工具。
+                        print(f"[Agent.chat] pre_hooks/permit 放行, 执行工具")
                         result = self._exec_tool(tc)
                         self._post_hooks(tc, result)
+                        print(f"[Agent.chat] 工具执行完成, 结果长度={len(result)}")
+                    else:
+                        print(f"[Agent.chat] pre_hooks/permit 拦截, 结果长度={len(result)}")
                         # self.messages是字典dict模式的 List集合
                     self.messages.append({
                         "role": "tool",
                         "tool_call_id": tc.id,
                         "content": result,
                     })
+                    print(f"[Agent.chat] 追加 tool 消息后: {len(self.messages)} 条")
                 else:
                     # parallel execution for multiple tool calls
+                    print(f"[Agent.chat] --- 并行执行 {len(resp.tool_calls)} 个工具 ---")
                     results = self._exec_tools_parallel(resp.tool_calls, on_tool)
-                    for tc, result in zip(resp.tool_calls, results):
+                    for i, (tc, result) in enumerate(zip(resp.tool_calls, results)):
+                        print(f"  [{i}] {tc.name} 结果长度={len(result)}")
                         self.messages.append({
                             "role": "tool",
                             "tool_call_id": tc.id,
                             "content": result,
                         })
+                    print(f"[Agent.chat] 追加 {len(results)} 条 tool 消息后: {len(self.messages)} 条")
             except KeyboardInterrupt:
                 # Ctrl+C mid-execution would leave the assistant tool_calls
                 # message without replies, poisoning the next request; backfill
+                print(f"[Agent.chat] !!! KeyboardInterrupt, 回填 pending tool_calls")
                 self._answer_pending_tool_calls(resp.tool_calls)
                 raise
 
             # compress if tool outputs are big
+            print(f"[Agent.chat] --- 第 {round_num+1} 轮后压缩 ---")
             self.context.maybe_compress(self.messages, self.llm)
+            print(f"[Agent.chat] 第 {round_num+1} 轮后压缩: {len(self.messages)} 条")
 
+        print(f"[Agent.chat] 达到最大轮数 {self.max_rounds}, 退出")
         return "(reached maximum tool-call rounds)"
 
     def _pre_hooks(self, tc) -> str | None:
@@ -151,11 +179,8 @@ class Agent:
         """Consent check for one call. None means go ahead; a string is the
         refusal, returned as the tool result instead of executing."""
         # plan mode outranks consent, even --yes: while it's on nothing mutates
-        #`Permission.READ_ONLY` 是一个只有 4 个元素的 frozenset：`{"read_file", "glob", "grep", "todo_write"}` 。
-        # `_permit` L149 的判断就是"plan_mode 开着 + 工具名不在这 4 个里 → 拒"。
-        # bash、write_file、edit_file、agent 这 4 个不在里面 → 被拒。
-        # grep、read_file、glob、todo_write 在里面 → 放行
         if self.plan_mode and tc.name not in Permission.READ_ONLY:
+            print(f"  [Agent._permit] plan_mode=True, 工具={tc.name} 不在 READ_ONLY 中, 拒绝")
             return (
                 "Plan mode is on, so this call was refused: plan mode is "
                 "read-only. Do not retry it. Keep investigating with the "
@@ -163,24 +188,33 @@ class Agent:
                 'approve it by typing "approve", or exit plan mode with /plan.'
             )
         if self.permission is None:
+            print(f"  [Agent._permit] plan_mode={self.plan_mode}  permission=None, 放行工具={tc.name}")
             return None
-        return self.permission.check(tc.name, tc.arguments)
+        result = self.permission.check(tc.name, tc.arguments)
+        print(f"  [Agent._permit] permission.check({tc.name}) = {result!r:.80}")
+        return result
 
     def _exec_tool(self, tc) -> str:
         """Execute a single tool call, returning the result string."""
         tool = self._tool_by_name.get(tc.name)
         if tool is None:
+            print(f"  [Agent._exec_tool] 未知工具: {tc.name}")
             return f"Error: unknown tool '{tc.name}'"
         # validate arguments first so a TypeError raised *inside* the tool isn't
         # mislabelled as a bad-arguments error from the caller
         try:
             inspect.signature(tool.execute).bind(**tc.arguments)
+            print(f"  [Agent._exec_tool] {tc.name} 参数校验通过")
         except TypeError as e:
+            print(f"  [Agent._exec_tool] {tc.name} 参数校验失败: {e}")
             return f"Error: bad arguments for {tc.name}: {e}"
         # a tool that blows up gets reported back as text, never kills the loop
         try:
-            return tool.execute(**tc.arguments)
+            result = tool.execute(**tc.arguments)
+            print(f"  [Agent._exec_tool] {tc.name} 执行成功, 结果长度={len(result)}")
+            return result
         except Exception as e:  # noqa: BLE001
+            print(f"  [Agent._exec_tool] {tc.name} 执行异常: {type(e).__name__}: {e}")
             return f"Error executing {tc.name}: {e}"
 
     def _exec_tools_parallel(self, tool_calls, on_tool=None) -> list[str]:
