@@ -333,8 +333,8 @@ def test_drain_streaming_chunks_assemble_llm_response():
     assert len(result.tool_calls) == 1
     assert result.tool_calls[0].id == "call_123"
     assert result.tool_calls[0].name == "bash"
-    assert result.tool_calls[0].arguments == {"command": '{"command":'}  # 被截断的 JSON，解析失败用空 dict
-    # 注意: args='{"command":' 不是合法 JSON，json.loads 会失败 -> 用空 dict
+    # args='{"command":' 不是合法 JSON，json.loads 失败 -> 走 except 用空 dict
+    assert result.tool_calls[0].arguments == {}
     assert result.prompt_tokens == 100
     assert result.completion_tokens == 50
     assert msg["role"] == "assistant"
