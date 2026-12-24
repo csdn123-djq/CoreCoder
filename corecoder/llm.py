@@ -317,6 +317,7 @@ class LLM:
 
     def _drain(self, stream, on_token, on_reasoning, model=None):
         """
+        `create()` 本身只负责「打通管道」（大模型http请求），`_drain` 负责「接住从管道（大模型）里流出来的数据」。
         流式输出（Streaming）是目前大模型工程化落地的标准配置
         LLM 底层是“流”的，数据是被 SSE 协议切碎成一个个 Chunk 推过来的，
         所以代码中需要一个 _drain 方法作为流式数据聚合器
@@ -444,18 +445,34 @@ class LLM:
         )
 
     def _call_with_retry(self, params: dict, max_retries: int = 3):
-        """Retry on transient errors with exponential backoff."""
+        """发起一次流式请求，瞬时错误用指数退避重试。
+
+        「流创建」与「流消费」分离:
+          - create() 只负责「接通管道」：向大模型发 HTTP 请求、建立 SSE
+            长连接，然后立即返回一个 Stream 迭代器（数据还没到本地）。
+          - _drain() 负责「接住水流」：在 ``for chunk in stream`` 中
+            逐块接收大模型推回的 token，并组装成 LLMResponse。
+
+        重试边界:
+          - 流创建阶段失败（限流/超时/连接拒绝/5xx）→ 安全重试，
+            因为用户还没看到任何输出，重试不会产生重复内容。
+          - 4xx 错误（如参数不合法）→ 不重试，直接抛。
+        """
         for attempt in range(max_retries):
             try:
                 self._check_budget()
+                # 接通管道：发起 HTTP 请求 + 建立 SSE 连接，返回 Stream 迭代器
+                # 水流（大模型的回答）在 _drain 的 for chunk in stream 中才逐块到达
                 return self.client.chat.completions.create(**params)
             except (RateLimitError, APITimeoutError, APIConnectionError):
+                # 限流/超时/连接拒绝: 等指数退避后重试
                 if attempt == max_retries - 1:
                     raise
                 wait = 2 ** attempt
                 time.sleep(wait)
             except APIError as e:
-                # retry 5xx server errors but not 4xx; base APIError has no status_code so read it defensively
+                # 5xx 服务端错误可重试; 4xx 客户端错误不重试
+                # base APIError 没有 status_code，防御性读取
                 status_code = getattr(e, "status_code", None)
                 if status_code and status_code >= 500 and attempt < max_retries - 1:
                     time.sleep(2 ** attempt)

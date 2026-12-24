@@ -248,30 +248,47 @@ def test_configured_budget_serializes_shared_llm_calls():
 # 模拟 OpenAI 流式协议的 6 个 chunk，验证 _drain 如何组装成 LLMResponse
 # ============================================================================
 
+def _make_tc_delta(idx, *, id=None, name=None, args=None):
+    """构造 tool_call delta。
+
+    对应 OpenAI 流式协议的 ChoiceDeltaToolCall:
+      {index: 0, id: "call_xxx", type: "function", function: {name, arguments}}
+    """
+    return types.SimpleNamespace(
+        index=idx,
+        id=id,
+        type="function",
+        function=types.SimpleNamespace(name=name, arguments=args),
+    )
+
+
 def _make_chunk(*, content=None, tool_calls=None, usage=None, finish_reason=None, role=None):
-    """构造一个模拟 OpenAI 流式 chunk 的 SimpleNamespace。"""
-    delta_kwargs = {}
-    if content is not None:
-        delta_kwargs["content"] = content
-    if tool_calls is not None:
-        delta_kwargs["tool_calls"] = tool_calls
-    if role is not None:
-        delta_kwargs["role"] = role
-    delta = types.SimpleNamespace(**delta_kwargs)
+    """构造一个模拟 OpenAI 流式 chunk 的 SimpleNamespace。
 
-    choice = types.SimpleNamespace(delta=delta, index=0, finish_reason=finish_reason)
-    kwargs = {"choices": [choice]}
-    if usage is not None:
-        kwargs["usage"] = types.SimpleNamespace(**usage)
-    else:
-        kwargs["usage"] = None
-    return types.SimpleNamespace(**kwargs)
+    对应 OpenAI 流式协议的 ChatCompletionChunk:
+      {choices: [{delta: {...}, index: 0, finish_reason: ...}], usage: {...} | None}
+    """
+    # 第一层: delta (增量内容，只放非 None 的字段)
+    delta = types.SimpleNamespace(
+        **{k: v for k, v in [
+            ("role", role),               # 通常只有第一个 chunk 有
+            ("content", content),         # 文本增量
+            ("tool_calls", tool_calls),   # 工具调用增量
+        ] if v is not None}
+    )
 
+    # 第二层: choice (单个选项)
+    choice = types.SimpleNamespace(
+        delta=delta,
+        index=0,
+        finish_reason=finish_reason,   # "stop" / "tool_calls" / None
+    )
 
-def _make_tc_delta(idx, id=None, name=None, args=None):
-    """构造一个模拟 tool_call delta 的 SimpleNamespace。"""
-    func = types.SimpleNamespace(name=name, arguments=args)
-    return types.SimpleNamespace(index=idx, id=id, type="function", function=func)
+    # 第三层: chunk (顶层，usage 只在最后一个 chunk 有)
+    return types.SimpleNamespace(
+        choices=[choice],
+        usage=types.SimpleNamespace(**usage) if usage else None,
+    )
 
 
 def test_drain_streaming_chunks_assemble_llm_response():
