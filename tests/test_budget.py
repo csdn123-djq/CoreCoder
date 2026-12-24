@@ -241,3 +241,164 @@ def test_configured_budget_serializes_shared_llm_calls():
     assert not errors
     assert create.call_count == 2
     assert state["peak"] == 1
+
+
+# ============================================================================
+# _drain 流式 chunk 聚合测试
+# 模拟 OpenAI 流式协议的 6 个 chunk，验证 _drain 如何组装成 LLMResponse
+# ============================================================================
+
+def _make_chunk(*, content=None, tool_calls=None, usage=None, finish_reason=None, role=None):
+    """构造一个模拟 OpenAI 流式 chunk 的 SimpleNamespace。"""
+    delta_kwargs = {}
+    if content is not None:
+        delta_kwargs["content"] = content
+    if tool_calls is not None:
+        delta_kwargs["tool_calls"] = tool_calls
+    if role is not None:
+        delta_kwargs["role"] = role
+    delta = types.SimpleNamespace(**delta_kwargs)
+
+    choice = types.SimpleNamespace(delta=delta, index=0, finish_reason=finish_reason)
+    kwargs = {"choices": [choice]}
+    if usage is not None:
+        kwargs["usage"] = types.SimpleNamespace(**usage)
+    else:
+        kwargs["usage"] = None
+    return types.SimpleNamespace(**kwargs)
+
+
+def _make_tc_delta(idx, id=None, name=None, args=None):
+    """构造一个模拟 tool_call delta 的 SimpleNamespace。"""
+    func = types.SimpleNamespace(name=name, arguments=args)
+    return types.SimpleNamespace(index=idx, id=id, type="function", function=func)
+
+
+def test_drain_streaming_chunks_assemble_llm_response():
+    """模拟 6 个 OpenAI 流式 chunk，验证 _drain 的聚合过程。"""
+    print(f"\n===== test_drain_streaming_chunks_assemble_llm_response =====")
+
+    # 构造 6 个 chunk，完全模拟用户描述的 OpenAI 流式协议
+    chunks = [
+        # chunk #1: 开始，role=assistant
+        _make_chunk(role="assistant", content=""),
+        # chunk #2: 文本增量 "Hello"
+        _make_chunk(content="Hello"),
+        # chunk #3: 文本增量 " world"
+        _make_chunk(content=" world"),
+        # chunk #4: tool_call 开始，带 id 和 name
+        _make_chunk(tool_calls=[_make_tc_delta(0, id="call_123", name="bash", args="")]),
+        # chunk #5: tool_call 参数增量（JSON 被拆成两半）
+        _make_chunk(tool_calls=[_make_tc_delta(0, args='{"command":')]),
+        # chunk #6: 结束 + usage
+        _make_chunk(
+            content=None,
+            finish_reason="tool_calls",
+            usage={"prompt_tokens": 100, "completion_tokens": 50},
+        ),
+    ]
+
+    stream = iter(chunks)
+    llm = _llm(None)  # 无预算限制
+    print(f"构造了 {len(chunks)} 个 chunk 的流式响应")
+
+    # 调用 _drain，同时收集 on_token 回调
+    collected_tokens = []
+    result = llm._drain(stream, on_token=lambda t: collected_tokens.append(t), on_reasoning=None)
+
+    print(f"\n--- _drain 结果 ---")
+    print(f"  content          : {result.content!r}")
+    print(f"  content 长度     : {len(result.content)}")
+    print(f"  tool_calls 数量  : {len(result.tool_calls)}")
+    for i, tc in enumerate(result.tool_calls):
+        print(f"    [{i}] id={tc.id}  name={tc.name}  arguments={tc.arguments}")
+    print(f"  prompt_tokens    : {result.prompt_tokens}")
+    print(f"  completion_tokens: {result.completion_tokens}")
+    print(f"  reasoning_content: {result.reasoning_content!r}")
+    print(f"  on_token 收集    : {collected_tokens}")
+
+    print(f"\n--- 验证 message property ---")
+    msg = result.message
+    print(f"  role             : {msg['role']}")
+    print(f"  content          : {msg['content']!r}")
+    print(f"  tool_calls       : {msg.get('tool_calls')}")
+    print(f"  tool_call arguments (原始 JSON) : {msg['tool_calls'][0]['function']['arguments']!r}")
+
+    print(f"\n--- 验证累计用量 ---")
+    print(f"  total_prompt_tokens   : {llm.total_prompt_tokens}")
+    print(f"  total_completion_tokens: {llm.total_completion_tokens}")
+
+    # 断言
+    assert result.content == "Hello world"
+    assert len(result.tool_calls) == 1
+    assert result.tool_calls[0].id == "call_123"
+    assert result.tool_calls[0].name == "bash"
+    assert result.tool_calls[0].arguments == {"command": '{"command":'}  # 被截断的 JSON，解析失败用空 dict
+    # 注意: args='{"command":' 不是合法 JSON，json.loads 会失败 -> 用空 dict
+    assert result.prompt_tokens == 100
+    assert result.completion_tokens == 50
+    assert msg["role"] == "assistant"
+    assert msg["content"] == "Hello world"
+    assert len(msg["tool_calls"]) == 1
+    assert msg["tool_calls"][0]["id"] == "call_123"
+    assert llm.total_prompt_tokens == 100
+    assert llm.total_completion_tokens == 50
+
+
+def test_drain_streaming_with_valid_json_tool_call():
+    """tool_call 参数 JSON 完整拼接后能正确解析。"""
+    print(f"\n===== test_drain_streaming_with_valid_json_tool_call =====")
+
+    chunks = [
+        _make_chunk(content="Let me run that"),
+        _make_chunk(tool_calls=[_make_tc_delta(0, id="call_abc", name="bash", args='{"command": ')]),
+        _make_chunk(tool_calls=[_make_tc_delta(0, args='"ls"}')]),
+        _make_chunk(finish_reason="tool_calls", usage={"prompt_tokens": 50, "completion_tokens": 20}),
+    ]
+
+    stream = iter(chunks)
+    llm = _llm(None)
+    result = llm._drain(stream, on_token=None, on_reasoning=None)
+
+    print(f"  content          : {result.content!r}")
+    print(f"  tool_calls[0]     : id={result.tool_calls[0].id}  name={result.tool_calls[0].name}")
+    print(f"  arguments         : {result.tool_calls[0].arguments}")
+    print(f"  prompt_tokens     : {result.prompt_tokens}")
+    print(f"  completion_tokens : {result.completion_tokens}")
+
+    assert result.content == "Let me run that"
+    assert result.tool_calls[0].arguments == {"command": "ls"}
+    assert result.prompt_tokens == 50
+    assert result.completion_tokens == 20
+
+
+def test_drain_reasoning_content_collected_separately():
+    """thinking 模型的 reasoning_content 单独收集，不混入 content。"""
+    print(f"\n===== test_drain_reasoning_content_collected_separately =====")
+
+    # 模拟 DeepSeek 的 reasoning_content 字段
+    reasoning_delta = types.SimpleNamespace(content="Let me think...", reasoning_content="用户问了...")
+    reasoning_choice = types.SimpleNamespace(delta=reasoning_delta, index=0, finish_reason=None)
+    reasoning_chunk = types.SimpleNamespace(choices=[reasoning_choice], usage=None)
+
+    answer_delta = types.SimpleNamespace(content="The answer is 42", reasoning_content=None)
+    answer_choice = types.SimpleNamespace(delta=answer_delta, index=0, finish_reason="stop")
+    answer_chunk = types.SimpleNamespace(choices=[answer_choice], usage=types.SimpleNamespace(prompt_tokens=20, completion_tokens=10))
+
+    stream = iter([reasoning_chunk, answer_chunk])
+    llm = _llm(None)
+
+    collected_reasoning = []
+    result = llm._drain(stream, on_token=None, on_reasoning=lambda r: collected_reasoning.append(r))
+
+    print(f"  content           : {result.content!r}")
+    print(f"  reasoning_content  : {result.reasoning_content!r}")
+    print(f"  on_reasoning 收集  : {collected_reasoning}")
+    print(f"  prompt_tokens     : {result.prompt_tokens}")
+    print(f"  completion_tokens : {result.completion_tokens}")
+
+    assert result.content == "Let me think...The answer is 42"
+    assert result.reasoning_content == "用户问了..."
+    assert collected_reasoning == ["用户问了..."]
+    assert result.prompt_tokens == 20
+    assert result.completion_tokens == 10

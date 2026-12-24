@@ -315,100 +315,133 @@ class LLM:
         print(f"  [LLM._chat] 所有模型都失败")
         raise last_err
 
-    def _drain(self, stream, on_token, on_reasoning, model: str | None = None) -> LLMResponse:
-        """Consume one stream into an LLMResponse."""
-        print(f"  [LLM._drain] 进入: model={model}")
-        content_parts: list[str] = []
-        reasoning_parts: list[str] | None = None
-        tc_map: dict[int, dict] = {}  # index -> {id, name, arguments_str}
+    def _drain(self, stream, on_token, on_reasoning, model=None):
+        """
+        流式输出（Streaming）是目前大模型工程化落地的标准配置
+        LLM 底层是“流”的，数据是被 SSE 协议切碎成一个个 Chunk 推过来的，
+        所以代码中需要一个 _drain 方法作为流式数据聚合器
+        消费一个 stream，拼成 LLMResponse。"""
+        content_parts = []
+        reasoning_parts = None  # 延迟初始化：没有 thinking model 就不分配
+        tc_map = {}  # index -> {"id":..., "name":..., "args":...}
         prompt_tok = 0
         completion_tok = 0
-        chunk_count = 0
 
         for chunk in stream:
-            chunk_count += 1
-            # usage info comes in the final chunk; getattr-style reads stay safe
-            # across OpenAI SDK objects and litellm's provider-varying shapes
+            # usage 只在最后一个 chunk 出现： usage（用量）
             usage = getattr(chunk, "usage", None)
-            if usage:
-                # some providers send usage with null fields; coerce to 0 so the
-                # running totals below don't blow up on int + None
-                prompt_tok = getattr(usage, "prompt_tokens", 0) or 0
-                completion_tok = getattr(usage, "completion_tokens", 0) or 0
-                print(f"  [LLM._drain] chunk #{chunk_count} usage: prompt={prompt_tok} completion={completion_tok}")
+            if usage is not None:
+                raw_prompt = getattr(usage, "prompt_tokens", 0)
+                if raw_prompt is None:
+                    raw_prompt = 0
+                prompt_tok = raw_prompt
 
-            if not getattr(chunk, "choices", None):
+                raw_completion = getattr(usage, "completion_tokens", 0)
+                if raw_completion is None:
+                    raw_completion = 0
+                completion_tok = raw_completion
+
+            choices = getattr(chunk, "choices", None)
+            if choices is None or len(choices) == 0:
                 continue
-            delta = chunk.choices[0].delta
+            delta = choices[0].delta
 
-            # thinking models stream their chain-of-thought separately; show
-            # it when someone is listening, but never mix it into the reply.
-            # reasoning_content is the DeepSeek/Kimi dialect, reasoning is
-            # what aggregators like OpenRouter normalize it to
+            # ── thinking 模型 CoT 收集 ─────────────────────
             reasoning_content = getattr(delta, "reasoning_content", None)
             if reasoning_content is not None:
                 if reasoning_parts is None:
                     reasoning_parts = []
-                    print(f"  [LLM._drain] chunk #{chunk_count} 开始接收 reasoning_content")
                 reasoning_parts.append(reasoning_content)
-            reasoning = reasoning_content or getattr(delta, "reasoning", None)
-            if reasoning and on_reasoning:
-                on_reasoning(reasoning)
 
-            # accumulate text
-            if getattr(delta, "content", None):
-                content_parts.append(delta.content)
-                if on_token:
-                    on_token(delta.content)
+            reasoning_alt = getattr(delta, "reasoning", None)  # OpenRouter 格式
+            if reasoning_content is not None:
+                reasoning_to_show = reasoning_content
+            else:
+                reasoning_to_show = reasoning_alt
 
-            # accumulate tool calls across chunks
-            if getattr(delta, "tool_calls", None):
-                for tc_delta in delta.tool_calls:
+            if reasoning_to_show is not None and on_reasoning is not None:
+                on_reasoning(reasoning_to_show)
+
+            # ── 文本累积 + 回调 ─────────────────────────────
+            chunk_text = getattr(delta, "content", None)
+            if chunk_text is not None:
+                content_parts.append(chunk_text)
+                if on_token is not None:
+                    on_token(chunk_text)
+
+            # ── tool_call 碎片按 index 分桶 ─────────────────
+            tool_calls_delta = getattr(delta, "tool_calls", None)
+            if tool_calls_delta is not None:
+                for tc_delta in tool_calls_delta:
                     idx = tc_delta.index
+
                     if idx not in tc_map:
                         tc_map[idx] = {"id": "", "name": "", "args": ""}
-                        print(f"  [LLM._drain] chunk #{chunk_count} 新 tool_call idx={idx}")
-                    if tc_delta.id:
-                        tc_map[idx]["id"] = tc_delta.id
-                        print(f"  [LLM._drain] chunk #{chunk_count} idx={idx} id={tc_delta.id}")
-                    if tc_delta.function:
-                        if tc_delta.function.name:
-                            tc_map[idx]["name"] = tc_delta.function.name
-                            print(f"  [LLM._drain] chunk #{chunk_count} idx={idx} name={tc_delta.function.name}")
-                        if tc_delta.function.arguments:
-                            tc_map[idx]["args"] += tc_delta.function.arguments
-                            print(f"  [LLM._drain] chunk #{chunk_count} idx={idx} args_len={len(tc_delta.function.arguments)} (累计={len(tc_map[idx]['args'])})")
 
-        # parse accumulated tool calls
-        parsed: list[ToolCall] = []
-        for idx in sorted(tc_map):
+                    if tc_delta.id is not None:
+                        tc_map[idx]["id"] = tc_delta.id
+
+                    if tc_delta.function is not None:
+                        if tc_delta.function.name is not None:
+                            tc_map[idx]["name"] = tc_delta.function.name
+                        if tc_delta.function.arguments is not None:
+                            # ── 原 llm.py: tc_map[idx]["args"] += ... ──
+                            #    += 是追加式拼接（流式拆成了多个碎片）
+                            tc_map[idx]["args"] += tc_delta.function.arguments
+
+        # ══════════════════════════════════════════════════════
+        # 碎片全部读完后统一 json.loads
+        # ══════════════════════════════════════════════════════
+        parsed = []
+        sorted_indices = sorted(tc_map.keys())
+        for idx in sorted_indices:
             raw = tc_map[idx]
             try:
-                args = json.loads(raw["args"])
-            except (json.JSONDecodeError, KeyError):
-                print(f"  [LLM._drain] idx={idx} args JSON 解析失败, 用空 dict")
-                args = {}
-            parsed.append(ToolCall(id=raw["id"], name=raw["name"], arguments=args))
+                args_dict = json.loads(raw["args"])
+            except json.JSONDecodeError:
+                args_dict = {}
+            except KeyError:
+                args_dict = {}
+            parsed.append(ToolCall(
+                id=raw["id"],
+                name=raw["name"],
+                arguments=args_dict,
+            ))
 
+        # ── 线程安全地累加 token 计数 ──────────────────────
         with self._usage_lock:
             self.total_prompt_tokens += prompt_tok
             self.total_completion_tokens += completion_tok
+
             if hasattr(self, "_usage_by_model"):
-                usage = self._usage_by_model.setdefault(model or self.model, [0, 0])
+                # ── 原 llm.py: usage = self._usage_by_model.setdefault(model or self.model, [0, 0])
+                #    去糖：手动检查 + 创建
+                if model is None:
+                    key = self.model
+                else:
+                    key = model
+
+                if key not in self._usage_by_model:
+                    self._usage_by_model[key] = [0, 0]
+                usage = self._usage_by_model[key]
                 usage[0] += prompt_tok
                 usage[1] += completion_tok
 
-        result = LLMResponse(
-            content="".join(content_parts),
+        # ── 构造 LLMResponse 返回 ───────────────────────────
+        full_content = "".join(content_parts)
+
+        if reasoning_parts is None:
+            full_reasoning = None
+        else:
+            full_reasoning = "".join(reasoning_parts)
+
+        return LLMResponse(
+            content=full_content,
             tool_calls=parsed,
             prompt_tokens=prompt_tok,
             completion_tokens=completion_tok,
-            reasoning_content=(
-                "".join(reasoning_parts) if reasoning_parts is not None else None
-            ),
+            reasoning_content=full_reasoning,
         )
-        print(f"  [LLM._drain] 结束: chunks={chunk_count} content={len(result.content)}字  tool_calls={len(parsed)}  prompt={prompt_tok}  completion={completion_tok}")
-        return result
 
     def _call_with_retry(self, params: dict, max_retries: int = 3):
         """Retry on transient errors with exponential backoff."""
