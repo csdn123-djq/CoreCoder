@@ -387,54 +387,47 @@ def test_agent_mode_schema_and_validation(monkeypatch):
 
 
 def test_real_chinese_parent_child_agent_flow():
-    """真实中文场景：父 agent 委派子 agent 调研认证实现。
+    """真实中文场景：父 agent 委派子 agent 调研认证实现（真实 LLM HTTP 调用）。
 
-    完整对话流（父子共享同一个 ScriptedLLM 队列，按调用顺序消费 turn）:
+    前置条件：环境里必须有可用的 api key（否则自动 skip，不污染 CI）。
+    完整对话流（由模型驱动）:
       用户 -> 父agent: "帮我调研代码库的认证实现"
-      父agent 第1轮: 调 agent 工具 -> 委派任务给子 agent
-      子agent 第1轮: 返回结论 "认证用的是 JWT，在 auth.py 的 verify_token()"
-      父agent 第2轮: 拿到子 agent 结果 -> 回复用户
+      父agent: 决定调 agent 工具 -> 委派任务给子 agent
+      子agent: 独立循环，自己调研 -> 返回结论给父 agent
+      父agent: 拿到 tool 回报 -> 综合结论回复用户
     """
-    from corecoder.llm import LLMResponse, ToolCall
-    from corecoder.demo import ScriptedLLM
+    import pytest
+    from corecoder.config import Config
+    from corecoder.llm import LLM
 
-    # ── 1. 准备 ScriptedLLM 脚本（父子共享队列，按顺序消费） ──
-    # turn 1: 父agent第1轮 -> 决定调 agent 工具
-    # turn 2: 子agent第1轮 -> 返回调研结论
-    # turn 3: 父agent第2轮 -> 拿到子agent结果，回复用户
-    scripted = ScriptedLLM([
-        # turn 1: 父 agent 决定委派子 agent
-        LLMResponse(
-            content="",
-            tool_calls=[ToolCall(
-                id="call_delegate",
-                name="agent",
-                arguments={"task": "调研代码库的认证实现方式，找出用了什么认证方案、在哪个文件"},
-            )],
-        ),
-        # turn 2: 子 agent 返回调研结论（子 agent 自己的循环）
-        LLMResponse(
-            content="认证用的是 JWT（JSON Web Token），实现在 auth.py 的 verify_token() 函数里。"
-                    "登录时签发 token，每个请求在 verify_token() 里校验签名和过期时间。"
-        ),
-        # turn 3: 父 agent 拿到子 agent 结果，回复用户
-        LLMResponse(
-            content="根据子 agent 的调研，认证用的是 JWT，在 auth.py 的 verify_token() 里实现。"
-        ),
-    ])
+    # ── 1. 从 .env 读真实配置，没 key 就 skip（真调要花钱，CI 里不跑） ──
+    config = Config.from_env()
+    if not config.api_key:
+        pytest.skip("无真实 API key（未配置 OPENAI_API_KEY / DEEPSEEK_API_KEY），跳过真实 LLM 调用测试")
 
-    # ── 2. 构造父 agent（带 agent 工具 + todo 工具） ──
-    agent_tool = AgentTool()
-    todo = TodoWriteTool()
-    parent = Agent(llm=scripted, tools=[agent_tool, todo])
+    llm = LLM(
+        model=config.model,
+        api_key=config.api_key,
+        base_url=config.base_url,
+    )
 
-    print(f"\n===== test_real_chinese_parent_child_agent_flow =====")
+    # ── 2. 构造父 agent，注入真实 LLM ──
+    # 必须用 ALL_TOOLS（bash/read/grep/glob/...），而非手工 [agent, todo]：
+    # 子 agent 的工具集是从父 agent 浅拷贝继承的，父工具集寒酸会导致
+    # 子 agent 只拿到 todo_write，无法真正调研代码库。
+    from corecoder.tools import ALL_TOOLS
+    parent = Agent(llm=llm, tools=list(ALL_TOOLS))
+
+    print(f"\n===== test_real_chinese_parent_child_agent_flow (真实LLM: {config.model} @ {config.base_url}) =====")
     print(f"父agent初始消息数: {len(parent.messages)}")
     print(f"父agent工具集    : {[t.name for t in parent.tools]}")
-    print(f"脚本剩余 turn 数 : {len(scripted._turns)}")
 
-    # ── 3. 父 agent 处理用户输入 ──
-    user_input = "帮我调研代码库的认证实现，告诉我结论"
+    # ── 3. 父 agent 处理用户输入（真的触发多轮 HTTP 调用） ──
+    # 轻量任务：单次 read_file 即可回答，避免子 agent 反复 grep/bash 撞 20 轮上限
+    user_input = (
+        "请委派一个子 agent 读一下 corecoder/tools/__init__.py 这个文件，"
+        "告诉我这个项目注册了哪几个工具。它返回结论后，你再综合回复给我。"
+    )
     print(f"\n用户输入: {user_input!r}")
 
     result = parent.chat(user_input)
@@ -443,7 +436,7 @@ def test_real_chinese_parent_child_agent_flow():
     print(f"\n───── 流转结果 ─────")
     print(f"父agent最终回复  : {result!r}")
     print(f"父agent最终消息数: {len(parent.messages)}")
-    print(f"脚本剩余 turn 数 : {len(scripted._turns)}  (应为 0)")
+    print(f"token 消耗       : prompt={llm.total_prompt_tokens}  completion={llm.total_completion_tokens}")
 
     print(f"\n───── 父agent消息历史 ─────")
     for i, msg in enumerate(parent.messages):
@@ -459,20 +452,20 @@ def test_real_chinese_parent_child_agent_flow():
         elif role == "tool":
             print(f"  [{i}] tool ({msg['tool_call_id']}): {msg['content'][:80]!r}...")
 
-    # ── 5. 断言 ──
-    # 最终回复应包含子 agent 的结论
-    assert "JWT" in result
-    assert "auth.py" in result
-
-    # 消息历史: user + assistant(tool_call) + tool(子agent结果) + assistant(最终回复)
-    assert len(parent.messages) == 4
+    # ── 5. 断言（真实 LLM 下只验证结构性契约，不绑定具体措辞） ──
+    # 父 agent 必然经过「调 agent 工具 -> 收到 tool 回报 -> 再回复」三步
+    assert len(parent.messages) >= 4, "至少应有 user + assistant(tool_call) + tool + assistant 回复"
     assert parent.messages[0]["role"] == "user"
-    assert parent.messages[1]["role"] == "assistant"
-    assert parent.messages[1]["tool_calls"][0]["function"]["name"] == "agent"
-    assert parent.messages[2]["role"] == "tool"
-    assert "JWT" in parent.messages[2]["content"]  # 子 agent 的结论在 tool 消息里
-    assert parent.messages[3]["role"] == "assistant"
-    assert "JWT" in parent.messages[3]["content"]
 
-    # 脚本全部消费完
-    assert len(scripted._turns) == 0
+    # 找到父 agent 调 agent 工具的那条 assistant 消息
+    tool_call_msg = next(m for m in parent.messages[1:] if m.get("tool_calls"))
+    assert tool_call_msg["tool_calls"][0]["function"]["name"] == "agent"
+
+    # 紧跟其后必有一条配对的 tool 回报消息
+    tool_reply = next(m for m in parent.messages if m["role"] == "tool")
+    assert tool_reply["tool_call_id"] == tool_call_msg["tool_calls"][0]["id"]
+
+    # 最终回复是最后一条 assistant 文本（模型自由生成，非空即可）
+    final_msg = parent.messages[-1]
+    assert final_msg["role"] == "assistant"
+    assert final_msg.get("content"), "最终回复不应为空"
