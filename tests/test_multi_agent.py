@@ -385,7 +385,7 @@ def test_agent_mode_schema_and_validation(monkeypatch):
     assert tool.execute(task="inspect", mode="writer").startswith("Error:")
     assert tool.execute(tasks=[{"task": "inspect", "mode": "writer"}]).startswith("Error:")
 
-
+# 最重要： 连接： 1. Agent核心过程 2. Context上下文压缩 3. LLM真实调用（流创建& 流接受） 4. 父子Agent调用
 def test_real_chinese_parent_child_agent_flow():
     """真实中文场景：父 agent 委派子 agent 调研认证实现（真实 LLM HTTP 调用）。
 
@@ -425,8 +425,8 @@ def test_real_chinese_parent_child_agent_flow():
     # ── 3. 父 agent 处理用户输入（真的触发多轮 HTTP 调用） ──
     # 轻量任务：单次 read_file 即可回答，避免子 agent 反复 grep/bash 撞 20 轮上限
     user_input = (
-        "请委派一个子 agent 读一下 corecoder/tools/__init__.py 这个文件，"
-        "告诉我这个项目注册了哪几个工具。它返回结论后，你再综合回复给我。"
+        "请委派一个子 agent 读一下 /Users/dujiaqi/Desktop/CoreCoder/article/06-session-and-cli.md这个文件，"
+        "告诉我这个文件我最要学习的部分。它返回结论后，你再综合回复给我。"
     )
     print(f"\n用户输入: {user_input!r}")
 
