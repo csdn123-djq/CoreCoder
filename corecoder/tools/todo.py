@@ -76,4 +76,8 @@ class TodoWriteTool(Tool):
 
     def render(self) -> str:
         """The checklist as text; Agent injects this into the system context."""
-        return "\n".join(f"{i}. [{t['status']}] {t['content']}" for i, t in enumerate(self._tasks, 1))
+        lines = []
+        for i, t in enumerate(self._tasks, 1):
+            line = f"{i}. [{t['status']}] {t['content']}"
+            lines.append(line)
+        return "\n".join(lines)
