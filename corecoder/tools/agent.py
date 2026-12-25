@@ -114,11 +114,16 @@ class AgentTool(Tool):
             by_name[name] = item
         for item in work:
             dependencies = item.get("depends_on", [])
-            if not isinstance(dependencies, list) or any(
-                not isinstance(dependency, str) or not dependency.strip() for dependency in dependencies
-            ):
+            # 验证 dependencies 列表：每个元素必须是非空字符串
+            valid_deps = []
+            if isinstance(dependencies, list):
+                for dependency in dependencies:
+                    if not isinstance(dependency, str) or not dependency.strip():
+                        raise ValueError(f"worker {item['name']!r} has an invalid depends_on list")
+                    valid_deps.append(dependency.strip())
+            else:
                 raise ValueError(f"worker {item['name']!r} has an invalid depends_on list")
-            item["depends_on"] = [dependency.strip() for dependency in dependencies]
+            item["depends_on"] = valid_deps
             for dependency in item["depends_on"]:
                 if dependency == item["name"]:
                     raise ValueError(f"worker {item['name']!r} depends on itself")
@@ -129,13 +134,31 @@ class AgentTool(Tool):
         completed = set()
         waves = []
         while pending:
-            ready = [item for item in pending if all(name in completed for name in item["depends_on"])]
+            # 找出所有依赖已完成的 worker
+            ready = []
+            for item in pending:
+                all_deps_done = True
+                for name in item["depends_on"]:
+                    if name not in completed:
+                        all_deps_done = False
+                        break
+                if all_deps_done:
+                    ready.append(item)
             if not ready:
                 raise ValueError("worker dependency cycle detected")
             waves.append(ready)
-            completed.update(item["name"] for item in ready)
-            ready_names = {item["name"] for item in ready}
-            pending = [item for item in pending if item["name"] not in ready_names]
+            # 记录这一批完成的 worker 名字
+            for item in ready:
+                completed.add(item["name"])
+            # 从 pending 中移除这一批
+            ready_names = set()
+            for item in ready:
+                ready_names.add(item["name"])
+            new_pending = []
+            for item in pending:
+                if item["name"] not in ready_names:
+                    new_pending.append(item)
+            pending = new_pending
         return waves
 
     def _run_one(self, item: dict, cwd: str | None, dependency_reports: dict | None = None) -> str:
@@ -146,11 +169,17 @@ class AgentTool(Tool):
         try:
             set_tracked_cwd(cwd)
             name = item.get("name")
-            prompt = item["task"] if name is None else f"You are {name}.\n\n{item['task']}"
+            # 如果有名字就加身份前缀，否则直接用任务文本
+            if name is None:
+                prompt = item["task"]
+            else:
+                prompt = f"You are {name}.\n\n{item['task']}"
             if dependency_reports:
-                prompt += "\n\nCompleted upstream reports:\n" + "\n\n".join(
-                    f"### {dependency}\n{report}" for dependency, report in dependency_reports.items()
-                )
+                # 把上游 worker 的报告拼进 prompt
+                upstream_parts = []
+                for dependency, report in dependency_reports.items():
+                    upstream_parts.append(f"### {dependency}\n{report}")
+                prompt += "\n\nCompleted upstream reports:\n" + "\n\n".join(upstream_parts)
             result = self._new_subagent(item.get("mode", "coder")).chat(prompt)
             if len(result) > 5000:
                 result = result[:4500] + "\n... (sub-agent output truncated)"
@@ -177,19 +206,30 @@ class AgentTool(Tool):
                 return f"Error: tasks must contain 1 to {_MAX_TEAM_SIZE} workers"
             work = []
             for i, item in enumerate(tasks, 1):
-                prompt = item.get("task") if isinstance(item, dict) else None
-                name = item.get("name") if isinstance(item, dict) else None
-                worker_mode = item.get("mode", mode) if isinstance(item, dict) else None
+                # 如果 item 不是 dict 就当 None 处理
+                if isinstance(item, dict):
+                    prompt = item.get("task")
+                    name = item.get("name")
+                    worker_mode = item.get("mode", mode)
+                else:
+                    prompt = None
+                    name = None
+                    worker_mode = None
                 if not isinstance(prompt, str) or not prompt.strip():
                     return f"Error: task {i} needs a non-empty 'task' string"
                 if name is not None and (not isinstance(name, str) or not name.strip()):
                     return f"Error: task {i} needs a non-empty 'name' when provided"
                 if not isinstance(worker_mode, str) or worker_mode not in {"coder", "research"}:
                     return f"Error: task {i} has invalid mode {worker_mode!r}; expected 'coder' or 'research'"
+                # 如果没给名字就自动编号
+                if name:
+                    final_name = name.strip()
+                else:
+                    final_name = f"agent-{i}"
                 work.append(
                     {
                         "task": prompt,
-                        "name": name.strip() if name else f"agent-{i}",
+                        "name": final_name,
                         "depends_on": item.get("depends_on", []),
                         "mode": worker_mode,
                     }
@@ -213,32 +253,37 @@ class AgentTool(Tool):
         for wave in waves:
             ready = []
             for item in wave:
-                failed_dependency = next(
-                    (
-                        dependency
-                        for dependency in item["depends_on"]
-                        if results[dependency].startswith(("Sub-agent error:", "Sub-agent skipped:"))
-                    ),
-                    None,
-                )
+                # 检查是否有上游 worker 失败了
+                failed_dependency = None
+                for dependency in item["depends_on"]:
+                    dep_result = results[dependency]
+                    if dep_result.startswith(("Sub-agent error:", "Sub-agent skipped:")):
+                        failed_dependency = dependency
+                        break
                 if failed_dependency is not None:
                     results[item["name"]] = f"Sub-agent skipped: dependency {failed_dependency!r} failed"
                 else:
                     ready.append(item)
             if not ready:
                 continue
-            with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(ready))) as pool:
-                completed = list(
-                    pool.map(
-                        lambda item: self._run_one(
-                            item,
-                            cwd,
-                            {dependency: results[dependency] for dependency in item["depends_on"]},
-                        ),
-                        ready,
-                    )
-                )
-            results.update({item["name"]: result for item, result in zip(ready, completed)})
 
-        reports = [f"### {item['name']}\n{results[item['name']]}" for item in work]
+            # 把每个 worker 的上游报告准备好
+            def run_worker(item):
+                upstream_reports = {}
+                for dependency in item["depends_on"]:
+                    upstream_reports[dependency] = results[dependency]
+                return self._run_one(item, cwd, upstream_reports)
+
+            max_workers = min(4, len(ready))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+                completed = list(pool.map(run_worker, ready))
+
+            # 按名字存结果
+            for item, result in zip(ready, completed):
+                results[item["name"]] = result
+
+        # 生成汇总报告
+        reports = []
+        for item in work:
+            reports.append(f"### {item['name']}\n{results[item['name']]}")
         return f"[Sub-agent team: {len(work)} reports]\n\n" + "\n\n".join(reports)

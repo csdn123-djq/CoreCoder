@@ -34,10 +34,17 @@ class Agent:
         project_instructions: str | None = None,
     ):
         self.llm = llm
-        self.tools = tools if tools is not None else ALL_TOOLS
+        # 如果调用方传了 tools 就用传入的，否则用默认全量工具集
+        if tools is not None:
+            self.tools = tools
+        else:
+            self.tools = ALL_TOOLS
         self.permission = permission
         self.hooks = hooks
-        self._tool_by_name = {t.name: t for t in self.tools}
+        # 建立 name -> Tool 的映射表，方便按名字查找
+        self._tool_by_name = {}
+        for t in self.tools:
+            self._tool_by_name[t.name] = t
         self.messages: list[dict] = []
         self.context = ContextManager(max_tokens=max_context_tokens)
         self.max_rounds = max_rounds
@@ -51,7 +58,12 @@ class Agent:
             if isinstance(t, AgentTool):
                 t._parent_agent = self
 
-        self._todo = next((t for t in self.tools if isinstance(t, TodoWriteTool)), None)
+        # 查找 TodoWriteTool 实例（可能不存在）
+        self._todo = None
+        for t in self.tools:
+            if isinstance(t, TodoWriteTool):
+                self._todo = t
+                break
 
     def _full_messages(self) -> list[dict]:
         system = self._system
@@ -65,10 +77,16 @@ class Agent:
             rendered = self._todo.render()
             if rendered:
                 system += "\n\n# Current task list\n" + rendered
-        return [{"role": "system", "content": system}] + self.messages
+        # 组装最终消息列表: system prompt + 历史消息
+        messages = [{"role": "system", "content": system}]
+        messages.extend(self.messages)
+        return messages
 
     def _tool_schemas(self) -> list[dict]:
-        return [t.schema() for t in self.tools]
+        schemas = []
+        for t in self.tools:
+            schemas.append(t.schema())
+        return schemas
 
     def chat(self, user_input: str, on_token=None, on_tool=None, on_reasoning=None) -> str:
         """Process one user message. May involve multiple LLM/tool rounds."""
@@ -121,7 +139,10 @@ class Agent:
                     if on_tool:
                         on_tool(tc.name, tc.arguments)
                         #对tool进行前置处理，为错则直接中断
-                    result = self._pre_hooks(tc) or self._permit(tc)
+                    result = self._pre_hooks(tc)
+                    if result is None:
+                        # pre_hooks 没拦截，再走 permission 审批
+                        result = self._permit(tc)
                     if result is None:
                         print(f"[Agent.chat] pre_hooks/permit 放行, 执行工具")
                         result = self._exec_tool(tc)
@@ -232,7 +253,14 @@ class Agent:
 
         # hooks and consent are settled up front on this thread: prompting
         # from pool workers would interleave several prompts on one terminal
-        results = [self._pre_hooks(tc) or self._permit(tc) for tc in tool_calls]
+        # 逐个工具跑 pre_hooks，如果没拦截再走 permit 审批
+        results = []
+        for tc in tool_calls:
+            gate_result = self._pre_hooks(tc)
+            if gate_result is None:
+                gate_result = self._permit(tc)
+            results.append(gate_result)
+
         # the tracked cwd is thread-local, so pool workers would otherwise
         # start from the launch directory: hand the session cwd in, and merge
         # any cd back in call order so the batch behaves like a sequence
@@ -248,18 +276,23 @@ class Agent:
                 cwd_after = get_tracked_cwd()
                 # only a worker that actually moved the dir reports back; a
                 # sibling that merely inherited the base must not revert a cd
-                return i, out, cwd_after if cwd_after != base_cwd else None
+                if cwd_after != base_cwd:
+                    return i, out, cwd_after
+                else:
+                    return i, out, None
 
-            futures = {
-                i: pool.submit(run, i, tc, session_cwd)
-                for i, tc in enumerate(tool_calls)
-                if results[i] is None
-            }
+            # 只提交没被拦截的工具到线程池
+            futures = {}
+            for i, tc in enumerate(tool_calls):
+                if results[i] is None:
+                    futures[i] = pool.submit(run, i, tc, session_cwd)
+
             for i, future in futures.items():
                 i, results[i], worker_cwd = future.result()
                 if worker_cwd is not None:
                     session_cwd = worker_cwd
                     set_tracked_cwd(worker_cwd)
+
         for i in futures:
             self._post_hooks(tool_calls[i], results[i])
         return results
@@ -271,7 +304,11 @@ class Agent:
         tool_calls without a matching tool reply for each id, so this keeps the
         history valid when execution is interrupted partway through.
         """
-        answered = {m.get("tool_call_id") for m in self.messages if m.get("role") == "tool"}
+        # 收集所有已经有回复的 tool_call_id
+        answered = set()
+        for m in self.messages:
+            if m.get("role") == "tool":
+                answered.add(m.get("tool_call_id"))
         for tc in tool_calls:
             if tc.id not in answered:
                 self.messages.append({
