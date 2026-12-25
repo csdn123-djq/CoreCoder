@@ -55,6 +55,8 @@ class Agent:
 
         # wire up sub-agent capability
         for t in self.tools:
+      # 遍历自己的工具列表，找到`AgentTool` 实例，把`self` （当前主 agent）赋值给它的`_parent_agent` 属性。
+      # 因为 AgentTool 是个普通工具 ，主 agent 循环里调用工具的流程对它没有任何特殊处理
             if isinstance(t, AgentTool):
                 t._parent_agent = self
 

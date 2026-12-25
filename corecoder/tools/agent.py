@@ -180,6 +180,8 @@ class AgentTool(Tool):
                 for dependency, report in dependency_reports.items():
                     upstream_parts.append(f"### {dependency}\n{report}")
                 prompt += "\n\nCompleted upstream reports:\n" + "\n\n".join(upstream_parts)
+
+                #关键:!!!!!
             result = self._new_subagent(item.get("mode", "coder")).chat(prompt)
             if len(result) > 5000:
                 result = result[:4500] + "\n... (sub-agent output truncated)"
