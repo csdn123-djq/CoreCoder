@@ -24,6 +24,13 @@ def parent_agent():
 def test_multi_agent_schema_accepts_named_tasks():
     schema = AgentTool().schema()["function"]["parameters"]
     tasks = schema["properties"]["tasks"]
+    print(f"\n===== test_multi_agent_schema_accepts_named_tasks =====")
+    print(f"tasks.type          : {tasks['type']}")
+    print(f"tasks.maxItems      : {tasks['maxItems']}")
+    print(f"tasks.items.required: {tasks['items']['required']}")
+    print(f"tasks.items.name    : {'name' in tasks['items']['properties']}")
+    print(f"depends_on.type     : {tasks['items']['properties']['depends_on']['type']}")
+    print(f"anyOf               : {schema['anyOf']}")
     assert tasks["type"] == "array"
     assert tasks["maxItems"] == 8
     assert tasks["items"]["required"] == ["task"]
@@ -51,10 +58,20 @@ def test_single_sub_agent_keeps_its_existing_contract(monkeypatch):
         captured["text"] = text
         captured["todo"] = self._todo
         captured["has_agent_tool"] = any(isinstance(t, AgentTool) for t in self.tools)
+        captured["tool_names"] = [t.name for t in self.tools]
         return "done"
 
     monkeypatch.setattr(Agent, "chat", fake_chat)
-    assert tool.execute(task="inspect the parser") == "[Sub-agent completed]\ndone"
+    result = tool.execute(task="inspect the parser")
+    print(f"\n===== test_single_sub_agent_keeps_its_existing_contract =====")
+    print(f"返回结果           : {result!r}")
+    print(f"子agent收到的 prompt: {captured['text']!r}")
+    print(f"子agent是否有 agent 工具: {captured['has_agent_tool']}")
+    print(f"子agent的工具集     : {captured['tool_names']}")
+    print(f"子agent的任务清单   : {captured['todo']._tasks}")
+    print(f"父agent的消息数     : {len(parent.messages)}")
+    print(f"父agent的任务清单   : {parent_todo._tasks}")
+    assert result == "[Sub-agent completed]\ndone"
     assert captured["text"] == "inspect the parser"
     assert captured["todo"] is not parent_todo
     assert captured["todo"]._tasks == []
@@ -95,6 +112,13 @@ def test_named_sub_agents_overlap_and_report_in_input_order(monkeypatch):
     ]
     result = tool.execute(tasks=tasks)
 
+    print(f"\n===== test_named_sub_agents_overlap_and_report_in_input_order =====")
+    print(f"3个worker并发完成顺序: {events}")
+    print(f"3个worker是否独立实例: {len({child['id'] for child in children.values()})} 个不同 id")
+    for role, child in children.items():
+        print(f"  {role}: has_agent_tool={child['has_agent_tool']}  todo={child['todo_tasks']}  messages={len(child['messages'])}")
+    print(f"汇总报告顺序: researcher < implementer < reviewer")
+    print(f"报告片段: {result[result.index('### researcher'):result.index('### researcher')+60]!r}")
     assert events == ["reviewer", "implementer", "researcher"]
     assert result.index("### researcher") < result.index("### implementer") < result.index("### reviewer")
     assert "### researcher\nresearcher report" in result
@@ -120,6 +144,10 @@ def test_multi_agent_failure_does_not_cancel_siblings(monkeypatch):
 
     monkeypatch.setattr(Agent, "chat", fake_chat)
     result = tool.execute(tasks=[{"task": "healthy"}, {"task": "broken"}])
+    print(f"\n===== test_multi_agent_failure_does_not_cancel_siblings =====")
+    print(f"healthy 结果: {'healthy report' in result}")
+    print(f"broken 结果: {'Sub-agent error: synthetic failure' in result}")
+    print(f"两个worker互不影响，一个异常不取消另一个")
     assert "healthy report" in result
     assert "Sub-agent error: synthetic failure" in result
 
@@ -153,6 +181,11 @@ def test_multi_agent_dependencies_share_results_in_dependency_order(monkeypatch)
 
     assert events.index(("end", "researcher")) < events.index(("start", "implementer"))
     assert events.index(("end", "implementer")) < events.index(("start", "reviewer"))
+    print(f"\n===== test_multi_agent_dependencies_share_results_in_dependency_order =====")
+    print(f"事件流转: {events}")
+    print(f"依赖链: researcher -> implementer -> reviewer")
+    print(f"implementer 的 prompt 含 'researcher report': {'researcher report' in prompts.get('implementer', '')}")
+    print(f"reviewer 的 prompt 含 'implementer report': {'implementer report' in prompts.get('reviewer', '')}")
     assert result.index("### reviewer") < result.index("### implementer") < result.index("### researcher")
     assert "researcher report" in prompts["implementer"]
     assert "implementer report" in prompts["reviewer"]
@@ -178,8 +211,14 @@ def test_multi_agent_failed_dependency_skips_downstream_but_not_independent_work
         ]
     )
 
+    skipped_msg = "Sub-agent skipped: dependency 'researcher' failed"
+    print(f"\n===== test_multi_agent_failed_dependency_skips_downstream_but_not_independent_work =====")
+    print(f"实际启动的 worker: {started}")
+    print(f"期望: {{'researcher', 'reviewer'}} (implementer 被跳过)")
+    print(f"skipped 消息: {skipped_msg in result}")
+    print(f"reviewer 独立完成: {'reviewer report' in result}")
     assert len(started) == 2 and set(started) == {"researcher", "reviewer"}
-    assert "Sub-agent skipped: dependency 'researcher' failed" in result
+    assert skipped_msg in result
     assert "reviewer report" in result
 
 
@@ -253,6 +292,11 @@ def test_shared_llm_usage_accounting_is_serialized():
     )
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
         list(pool.map(lambda _: llm._drain(iter([chunk]), None, None), range(4)))
+    print(f"\n===== test_shared_llm_usage_accounting_is_serialized =====")
+    print(f"并发 4 线程 drain 后:")
+    print(f"  total_prompt_tokens   : {llm.total_prompt_tokens}")
+    print(f"  total_completion_tokens: {llm.total_completion_tokens}")
+    print(f"  峰值并发 active         : {InstrumentedInt.maximum} (必须=1，证明锁串行化)")
     assert llm.total_prompt_tokens == 4
     assert llm.total_completion_tokens == 4
     assert InstrumentedInt.maximum == 1
