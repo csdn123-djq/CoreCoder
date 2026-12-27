@@ -22,6 +22,15 @@ SESSIONS_DIR = Path.home() / ".corecoder" / "sessions"
 _SAFE_SESSION_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _MAX_SESSION_ID_LEN = 100  # keep filenames comfortably under the OS limit
 _MAX_SESSION_TITLE_LEN = 120
+""" session的作用：
+  你聊天时                          你想存档时                        你想续聊时
+┌──────────┐   /save        ┌──────────────────┐   corecoder -r <id>   ┌──────────┐
+│ Agent    │ ────────────→  │ ~/.corecoder/    │ ──────────────────→ │ Agent    │
+│ .messages│  save_session │ sessions/*.json  │  load_session        │ .messages│
+│ (内存)    │               │ (磁盘快照)        │  (messages, model)   │ (内存)   │
+└──────────┘                └──────────────────┘                      └──────────┘
+   实时记忆                      持久存档                                 恢复现场
+"""
 
 
 def _validate_session_title(title: str) -> str | None:
