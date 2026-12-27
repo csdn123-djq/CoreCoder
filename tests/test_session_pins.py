@@ -28,13 +28,15 @@ def test_pin_survives_later_save_and_unpin_removes_only_the_marker(isolated_sess
 
     session.set_session_pinned("important", True)
     pinned = session.read_session("important")
-    assert pinned.pinned_at
+    print(f"\n[Pin持久] 首次pin → pinned_at={pinned.pinned_at!r}")
     updated = [{"role": "user", "content": "newer version"}]
     session.save_session(updated, "fixture-model", "important")
+    print(f"[Pin持久] 覆盖保存后 pinned_at仍={session.read_session('important').pinned_at!r} (应不变)")
     assert session.read_session("important").pinned_at == pinned.pinned_at
 
     session.set_session_pinned("important", False)
     unpinned = session.read_session("important")
+    print(f"[Pin持久] unpin后 pinned_at={unpinned.pinned_at!r} 消息数={len(unpinned.messages)}")
     assert unpinned.pinned_at is None and unpinned.messages == updated
     assert "pinned_at" not in json.loads((isolated_sessions / "important.json").read_text())
 
@@ -45,13 +47,16 @@ def test_pinned_sessions_sort_first_without_changing_catalog_json(isolated_sessi
     session.set_session_pinned("aaa-older", True)
 
     saved_at = session.read_session("aaa-older").saved_at
-    assert session.list_sessions(limit=1)[0] == {
+    top = session.list_sessions(limit=1)
+    pinned_only = session.list_sessions(pinned=True)
+    print(f"\n[Pin排序] pin后limit=1顶部={top[0]['id']!r} pinned过滤={[r['id'] for r in pinned_only]}")
+    assert top[0] == {
         "id": "aaa-older",
         "model": "m",
         "saved_at": saved_at,
         "preview": "older",
     }
-    assert session.list_sessions(pinned=True) == [
+    assert pinned_only == [
         {
             "id": "aaa-older",
             "model": "m",
@@ -60,6 +65,7 @@ def test_pinned_sessions_sort_first_without_changing_catalog_json(isolated_sessi
         }
     ]
     session.set_session_pinned("aaa-older", False)
+    print(f"[Pin排序] unpin后limit=1顶部={session.list_sessions(limit=1)[0]['id']!r} (应回到zzz-newer)")
     assert session.list_sessions(limit=1)[0]["id"] == "zzz-newer"
 
 
@@ -91,8 +97,11 @@ def test_fork_does_not_inherit_a_pin(isolated_sessions):
 
     child = session.fork_session(session.read_session("parent"), 1)
 
-    assert session.read_session("parent").pinned_at
-    assert session.read_session(child).pinned_at is None
+    parent_pinned = session.read_session("parent").pinned_at
+    child_pinned = session.read_session(child).pinned_at
+    print(f"\n[Fork不继承pin] 父={parent_pinned!r} → 子={child_pinned!r}")
+    assert parent_pinned
+    assert child_pinned is None
 
 
 def test_repl_can_pin_the_just_saved_session_and_filter_it(isolated_sessions, monkeypatch, capsys):

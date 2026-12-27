@@ -21,11 +21,14 @@ def test_save_twice_updates_one_session_and_one_usage_entry(monkeypatch, tmp_pat
     repl_with(monkeypatch, agent, ["/save", "/save", "quit"])
 
     files = list(tmp_path.glob("*.json"))
+    print(f"\n[双次保存] 触发两次/save后磁盘文件数={len(files)} (应为1，不产生重复)")
     assert len(files) == 1
     data = json.loads(files[0].read_text(encoding="utf-8"))
+    print(f"[双次保存] 文件id={data['id']!r} usage={data['usage']}")
     assert data["id"] == agent.session_id
     assert data["usage"]["completion_tokens"] == 2
     report = session_module.session_usage_report()
+    print(f"[双次保存] usage_report → sessions={len(report.sessions)} completion合计={report.completion_tokens}")
     assert len(report.sessions) == 1
     assert report.completion_tokens == 2
 
@@ -43,10 +46,12 @@ def test_resumed_save_updates_original_archive_and_keeps_metadata(monkeypatch, t
     agent = _agent()
     agent.session_id = session_id
     agent.messages = session_module.read_session(session_id).messages
+    print(f"\n[续聊保留元数据] 用id={session_id!r} 恢复agent messages数={len(agent.messages)}")
     repl_with(monkeypatch, agent, ["/save", "quit"])
 
     assert [p.stem for p in tmp_path.glob("*.json")] == [session_id]
     saved = session_module.read_session(session_id)
+    print(f"[续聊保留元数据] 再次/save后 title={saved.title!r} pinned={saved.pinned_at is not None}")
     assert saved.title == "Keep my title"
     assert saved.pinned_at is not None
 
@@ -59,10 +64,12 @@ def test_reset_clears_usage_and_does_not_leak_it_into_next_save(monkeypatch, tmp
     repl_with(monkeypatch, agent, ["/save", "/reset", "/tokens", "second", "/save", "quit"])
 
     out = capsys.readouterr().out
+    print(f"\n[/reset清零] /tokens输出片段: {out.strip()!r}")
     assert "Tokens: 0 prompt + 0 completion = 0 total" in out
     files = list(tmp_path.glob("*.json"))
-    assert len(files) == 2
     saves = [json.loads(path.read_text(encoding="utf-8")) for path in files]
+    print(f"[/reset清零] 磁盘文件数={len(files)} ids={[s['id'] for s in saves]} usage={[s['usage'] for s in saves]}")
+    assert len(files) == 2
     assert len({save["id"] for save in saves}) == 2
     assert all(save["usage"]["completion_tokens"] == 2 for save in saves)
     second = next(
@@ -84,10 +91,12 @@ def test_compact_forces_summary_below_automatic_threshold(monkeypatch, capsys):
         )
     ]
     before = len(agent.messages)
+    print(f"\n[/compact强压] 压前消息数={before} (max_tokens=1e6 远未达自动阈值)")
 
     repl_with(monkeypatch, agent, ["/compact", "quit"])
 
     out = capsys.readouterr().out
+    print(f"[/compact强压] 压后消息数={len(agent.messages)} 输出片段={out.strip()!r}")
     assert "Compressed:" in out
     assert len(agent.messages) < before
     assert "short summary" in agent.messages[0]["content"]
@@ -108,5 +117,6 @@ def test_compact_still_reports_short_conversation_without_calling_model(monkeypa
     repl_with(monkeypatch, agent, ["/compact", "quit"])
 
     out = capsys.readouterr().out
+    print(f"\n[/compact短对话] 消息数={len(agent.messages)} 输出片段={out.strip()!r}")
     assert "Nothing to compress" in out
     assert len(agent.messages) == 10

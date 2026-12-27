@@ -39,6 +39,7 @@ def test_failed_save_preserves_the_last_complete_session(tmp_path, monkeypatch):
     sid = save_session(old_messages, "model-a", "keep")
     saved = tmp_path / f"{sid}.json"
     before = saved.read_bytes()
+    print(f"\n[失败保存测试] 已写入基线快照 id={sid!r} 字节数={len(before)}")
 
     limits = resource.getrlimit(resource.RLIMIT_FSIZE)
     if limits[1] != resource.RLIM_INFINITY and limits[1] < 512:
@@ -53,6 +54,7 @@ def test_failed_save_preserves_the_last_complete_session(tmp_path, monkeypatch):
         signal.signal(signal.SIGXFSZ, handler)
 
     assert failed.value.errno == errno.EFBIG
+    print(f"[失败保存测试] 触发EFBIG({failed.value.errno}) 后，文件大小={len(saved.read_bytes())} (应仍={len(before)})")
     assert saved.read_bytes() == before
     assert load_session(sid) == (old_messages, "model-a")
     assert list(tmp_path.iterdir()) == [saved]
@@ -62,7 +64,9 @@ def test_successful_save_replaces_the_complete_session(tmp_path, monkeypatch):
     monkeypatch.setattr(session_module, "SESSIONS_DIR", tmp_path)
     sid = save_session([{"role": "user", "content": "before"}], "model-a", "keep")
     messages = [{"role": "user", "content": "第二次保存"}]
+    print(f"\n[覆盖保存测试] 首次id={sid!r} 覆盖前文件数={len(list(tmp_path.iterdir()))}")
     assert save_session(messages, "model-b", sid) == sid
+    print(f"[覆盖保存测试] 覆盖后load → model={load_session(sid)[1]!r} 文件数={len(list(tmp_path.iterdir()))}")
     assert load_session(sid) == (messages, "model-b")
     assert list(tmp_path.iterdir()) == [tmp_path / "keep.json"]
 
@@ -87,7 +91,7 @@ def test_session_id_absolute_path_is_stripped(tmp_path, monkeypatch):
     monkeypatch.setattr(session_module, "SESSIONS_DIR", tmp_path)
 
     sid = save_session([{"role": "user", "content": "x"}], "m", "/etc/shadow")
-
+    print(f"\n[绝对路径测试] 输入='/etc/shadow' → 规范化id={sid!r}")
     assert sid == "shadow"
     assert (tmp_path / "shadow.json").exists()
 
@@ -96,7 +100,7 @@ def test_session_id_windows_backslash_is_stripped(tmp_path, monkeypatch):
     monkeypatch.setattr(session_module, "SESSIONS_DIR", tmp_path)
 
     sid = save_session([{"role": "user", "content": "x"}], "m", r"..\..\secret")
-
+    print(f"\n[反斜杠测试] 输入='..\\..\\secret' → 规范化id={sid!r}")
     assert sid == "secret"
 
 
@@ -104,7 +108,7 @@ def test_session_id_length_is_capped(tmp_path, monkeypatch):
     monkeypatch.setattr(session_module, "SESSIONS_DIR", tmp_path)
 
     sid = save_session([{"role": "user", "content": "x"}], "m", "a" * 500)
-
+    print(f"\n[长度截断测试] 输入500字符 → 截断后id长度={len(sid)} (上限100)")
     assert len(sid) <= 100
     assert (tmp_path / f"{sid}.json").exists()
 
@@ -134,8 +138,8 @@ def test_session_roundtrips_unicode(tmp_path, monkeypatch):
 
     msgs = [{"role": "user", "content": "请帮我修复这个 bug"}]
     sid = save_session(msgs, "model-zh")
-
     raw = (tmp_path / f"{sid}.json").read_bytes()
+    print(f"\n[Unicode往返测试] 写入字节数={len(raw)} 含中文原文={'请帮我修复这个 bug'.encode() in raw}")
     assert "请帮我修复这个 bug".encode() in raw
     assert load_session(sid) == (msgs, "model-zh")
 
@@ -156,6 +160,7 @@ def test_invalid_utf8_session_is_skipped_in_listing(tmp_path, monkeypatch):
     (tmp_path / "zz_corrupt.json").write_bytes(b'{"id": "\xff\xfe')
 
     ids = [s["id"] for s in session_module.list_sessions()]
+    print(f"\n[坏文件列表过滤] 正常id={sid!r} 列表结果={ids} (应只保留1个)")
     assert sid in ids
     assert len(ids) == 1
 
@@ -186,6 +191,7 @@ def test_catalog_uses_resumable_filename_not_old_embedded_id(tmp_path, monkeypat
     }), encoding="utf-8")
 
     entry, = session_module.list_sessions()
+    print(f"\n[目录名优先] 磁盘文件名=renamed.json → catalog id={entry['id']!r} (嵌入式id='old-name'被忽略)")
     assert entry["id"] == "renamed"
     assert load_session(entry["id"]) == ([], "m")
 
@@ -212,6 +218,7 @@ def test_session_usage_roundtrips_and_survives_metadata_updates(tmp_path, monkey
     session_module.set_session_title(sid, "Cost review")
     session_module.set_session_pinned(sid, True)
     after = session_module.read_session(sid)
+    print(f"\n[Usage往返] 设置title/pin后 usage={after.usage} title={after.title!r} pinned={after.pinned_at is not None}")
     assert after.usage == usage and after.title == "Cost review" and after.pinned_at
 
 
@@ -236,6 +243,7 @@ def test_malformed_or_missing_usage_does_not_break_reading(tmp_path, monkeypatch
         },
     }), encoding="utf-8")
     parsed = session_module.read_session("partial").usage
+    print(f"\n[Usage降级] 部分坏数据 → 解析结果={parsed} (应丢弃bad模型，保留ok)")
     assert parsed == session_module.SessionUsage(3, 4, {"ok": (3, 4)})
 
 
@@ -250,6 +258,7 @@ def test_fork_session_does_not_copy_parent_usage(tmp_path, monkeypatch):
     )
     parent = session_module.read_session(parent_id)
     child_id = session_module.fork_session(parent, 2)
+    print(f"\n[Fork隔离] 父session={parent_id!r} usage={parent.usage} → 子session={child_id!r} usage={session_module.read_session(child_id).usage}")
     assert session_module.read_session(child_id).usage is None
 
 
@@ -267,6 +276,7 @@ def test_usage_snapshot_and_apply_restore_llm_counters():
     )
     restored = SimpleNamespace(model="other")
     session_module.apply_usage(restored, snapshot)
+    print(f"\n[快照/恢复] 恢复后 prompt={restored.total_prompt_tokens} completion={restored.total_completion_tokens} models={restored._usage_by_model}")
     assert restored.total_prompt_tokens == 100
     assert restored.total_completion_tokens == 40
     assert restored._usage_by_model == {"gpt-4o-mini": [80, 30], "deepseek-chat": [20, 10]}

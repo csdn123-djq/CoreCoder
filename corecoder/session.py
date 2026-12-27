@@ -210,6 +210,7 @@ def save_session(
         sid, model, len(messages), cwd,
         f"prompt={usage.prompt_tokens} completion={usage.completion_tokens}" if usage else None,
     )
+    #写入回话Session原子性操作
     result = _write_session(
         messages, model, sid, create_only=False,
         cwd=cwd, usage=usage,
@@ -265,6 +266,7 @@ def _write_session(
         session_id, len(payload), create_only,
     )
     staged = None
+    #原子性写入： 先写入临时文件，然后临时文件直接替代
     try:
         with NamedTemporaryFile(
             mode="w", encoding="utf-8", dir=path.parent,
@@ -341,10 +343,14 @@ class SavedSession:
 
 def fork_session(saved: SavedSession, before_turn: int) -> str:
     starts = saved.retained_turn_starts()
+    log.info("[fork] 开始: 父=%r 轮次数=%d 请求before_turn=%d", saved.session_id, len(starts), before_turn)
     if not 1 <= before_turn <= len(starts):
+        log.warning("[fork] 越界: before_turn=%d 不在[1,%d]", before_turn, len(starts))
         raise ValueError(f"Turn {before_turn} is out of range. Retained turns: {len(starts)}.")
     prefix = saved.messages[:starts[before_turn - 1]]
-    return _write_session(prefix, saved.model, _new_session_id(), create_only=True, cwd=saved.cwd)
+    child_id = _write_session(prefix, saved.model, _new_session_id(), create_only=True, cwd=saved.cwd)
+    log.info("[fork] 完成: 父=%r → 子=%r 前缀消息数=%d", saved.session_id, child_id, len(prefix))
+    return child_id
 
 
 def common_message_prefix(left: list[dict], right: list[dict]) -> int:
@@ -452,10 +458,12 @@ def file_activity(messages: list[dict]) -> list[FileActivity]:
         for path, tool, call_id in valid:
             if call_id is not None and call_id in reply_ids:
                 counts[(path, tool)][1] += 1
-    return [
+    result = [
         FileActivity(path, tool, requests, replies)
         for (path, tool), (requests, replies) in sorted(counts.items())
     ]
+    log.info("[file_activity] 消息数=%d → 文件工具条目=%d", len(messages), len(result))
+    return result
 
 
 def tool_activity(messages: list[dict]) -> list[ToolActivity]:
@@ -473,10 +481,12 @@ def tool_activity(messages: list[dict]) -> list[ToolActivity]:
             counts.setdefault(tool, [0, 0])[0] += 1
             if call_id is not None and call_id in reply_ids:
                 counts[tool][1] += 1
-    return [
+    result = [
         ToolActivity(tool, requests, replies)
         for tool, (requests, replies) in sorted(counts.items())
     ]
+    log.info("[tool_activity] 消息数=%d → 工具条目=%d", len(messages), len(result))
+    return result
 
 
 @dataclass(frozen=True)
@@ -529,10 +539,12 @@ def tool_failures(messages: list[dict]) -> list[ToolFailure]:
                 continue
             count, codes = counts.setdefault(tool, [0, set()])
             counts[tool] = [count + 1, codes | exit_codes]
-    return [
+    result = [
         ToolFailure(tool, count, tuple(sorted(codes)))
         for tool, (count, codes) in sorted(counts.items())
     ]
+    log.info("[tool_failures] 消息数=%d → 失败工具条目=%d", len(messages), len(result))
+    return result
 
 
 class SessionFormatError(ValueError):
@@ -594,6 +606,7 @@ def read_session(session_id: str) -> SavedSession:
 def set_session_pinned(session_id: str, pinned: bool) -> SavedSession:
     saved = read_session(session_id)
     pinned_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()) if pinned else None
+    log.info("[pin] %s → pinned_at=%s", session_id, pinned_at)
     _write_session(
         saved.messages, saved.model, saved.session_id, create_only=False, cwd=saved.cwd,
         pinned_at=pinned_at, preserve_pinned=False,
@@ -630,6 +643,10 @@ def list_sessions(
     query = query.strip().casefold()
     if search_content and not query:
         return []
+    log.info(
+        "[list_sessions] 查询: query=%r cwd=%s search_content=%s pinned=%s limit=%s",
+        query, cwd, search_content, pinned, limit,
+    )
     sessions = []
     for f in sorted(SESSIONS_DIR.glob("*.json"), reverse=True):
         if f.stem != _normalize_session_id(f.stem):
@@ -687,7 +704,9 @@ def list_sessions(
 
     sessions.sort(key=lambda item: (item[0], item[1]), reverse=True)
     records = [record for _, _, record in sessions]
-    return records[:limit] if limit is not None and limit > 0 else records
+    result = records[:limit] if limit is not None and limit > 0 else records
+    log.info("[list_sessions] 命中 %d 条 (过滤前已丢弃坏文件/越权条目)", len(result))
+    return result
 
 
 @dataclass(frozen=True)
@@ -707,6 +726,7 @@ class UsageReport:
 
 def session_usage_report(*, cwd: Path | None = None) -> UsageReport:
     """Collect saved sessions with recorded usage, newest first."""
+    log.info("[usage_report] 开始汇总 cwd=%s", cwd)
     sessions: list[SavedSession] = []
     without_usage = 0
     prompt_tokens = 0
