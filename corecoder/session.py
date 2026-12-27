@@ -37,11 +37,16 @@ def _normalize_session_id(session_id: str | None) -> str:
     if not session_id:
         return _new_session_id()
 
-    name = session_id.strip().replace("\\", "/").split("/")[-1]
-    name = _SAFE_SESSION_RE.sub("-", name).strip(".-_")
-    if len(name) > _MAX_SESSION_ID_LEN:
-        name = name[:_MAX_SESSION_ID_LEN].strip(".-_")
-    return name or _new_session_id()
+    normalized = session_id.strip()
+    unified = normalized.replace("\\", "/")
+    last_segment = unified.split("/")[-1]
+    cleaned = _SAFE_SESSION_RE.sub("-", last_segment).strip(".-_")
+    if len(cleaned) > _MAX_SESSION_ID_LEN:
+        trimmed = cleaned[:_MAX_SESSION_ID_LEN]
+        cleaned = trimmed.strip(".-_")
+    if cleaned:
+        return cleaned
+    return _new_session_id()
 
 
 def _new_session_id() -> str:
@@ -95,19 +100,26 @@ def _parse_usage(value: object) -> SessionUsage | None:
                 continue
             if _nonneg_int(p_tokens) and _nonneg_int(c_tokens):
                 models[name] = (int(p_tokens), int(c_tokens))
-    prompt_total = max(prompt, sum(p for p, _ in models.values()))
-    completion_total = max(completion, sum(c for _, c in models.values()))
+    # ── 去糖：把生成器 sum(p for p, _ in ...) 拆成显式累加 ──
+    prompt_from_models = 0
+    completion_from_models = 0
+    for prompt_val, completion_val in models.values():
+        prompt_from_models += prompt_val
+        completion_from_models += completion_val
+    prompt_total = max(prompt, prompt_from_models)
+    completion_total = max(completion, completion_from_models)
     return SessionUsage(prompt_total, completion_total, models)
 
-
 def _serialize_usage(usage: SessionUsage) -> dict:
+    # ── 去糖：把字典推导式 {name: {...} for name, ... in sorted(...)} 拆成显式循环 ──
+    models_out = {}
+    for name in sorted(usage.models):
+        prompt, completion = usage.models[name]
+        models_out[name] = {"prompt_tokens": prompt, "completion_tokens": completion}
     return {
         "prompt_tokens": usage.prompt_tokens,
         "completion_tokens": usage.completion_tokens,
-        "models": {
-            name: {"prompt_tokens": prompt, "completion_tokens": completion}
-            for name, (prompt, completion) in sorted(usage.models.items())
-        },
+        "models": models_out,
     }
 
 
@@ -124,13 +136,17 @@ def usage_snapshot(llm) -> SessionUsage:
             if not isinstance(name, str) or not name:
                 continue
             if isinstance(counts, (list, tuple)) and len(counts) >= 2:
-                p_tokens, c_tokens = counts[0], counts[1]
+                # ── 去糖：把 counts[0], counts[1] 显式取值，不依赖隐式切片 ──
+                p_tokens = counts[0]
+                c_tokens = counts[1]
                 if _nonneg_int(p_tokens) and _nonneg_int(c_tokens):
                     models[name] = (int(p_tokens), int(c_tokens))
-    if not models and (prompt or completion):
-        model = getattr(llm, "model", None)
-        if isinstance(model, str) and model:
-            models[model] = (prompt, completion)
+    # ── 去糖：把隐式真值判断 (if not models and (prompt or completion)) 拆成显式分支 ──
+    if len(models) == 0:
+        if prompt or completion:
+            model_name = getattr(llm, "model", None)
+            if isinstance(model_name, str) and model_name:
+                models[model_name] = (prompt, completion)
     return SessionUsage(prompt, completion, models)
 
 
@@ -138,13 +154,15 @@ def apply_usage(llm, usage: SessionUsage | None) -> None:
     """Restore saved usage counters onto an LLM-like object."""
     if usage is None:
         return
-    for name, value in (
+    # ── 去糖：把 for name, value in (...) 的元组解包拆成显式三次 setattr ──
+    usage_items = (
         ("total_prompt_tokens", usage.prompt_tokens),
         ("total_completion_tokens", usage.completion_tokens),
         ("_usage_by_model", {model: [p, c] for model, (p, c) in usage.models.items()}),
-    ):
+    )
+    for attr_name, attr_value in usage_items:
         try:
-            setattr(llm, name, value)
+            setattr(llm, attr_name, attr_value)
         except (AttributeError, TypeError):
             pass
 
@@ -243,17 +261,30 @@ class SavedSession:
     usage: SessionUsage | None = None
 
     def retained_turn_starts(self) -> list[int]:
-        start = 2 if ContextManager.has_summary_prefix(self.messages) else 0
-        return [i for i in range(start, len(self.messages)) if self.messages[i]["role"] == "user"]
+        # ── 去糖：把列表推导式 [i for i in range(...) if ...] 拆成显式 append ──
+        has_summary = ContextManager.has_summary_prefix(self.messages)
+        start = 2 if has_summary else 0
+        turn_starts = []
+        for i in range(start, len(self.messages)):
+            if self.messages[i]["role"] == "user":
+                turn_starts.append(i)
+        return turn_starts
 
     def retained_dialogue(self) -> Iterator[tuple[str, str]]:
-        start = 2 if ContextManager.has_summary_prefix(self.messages) else 0
+        has_summary = ContextManager.has_summary_prefix(self.messages)
+        start = 2 if has_summary else 0
         for i in range(start, len(self.messages)):
             message = self.messages[i]
             role = message["role"]
             content = message.get("content")
-            if role in ("user", "assistant") and isinstance(content, str) and content.strip():
-                yield role, content
+            # ── 去糖：把隐式 isinstance(content, str) and content.strip() 拆成显式判断 ──
+            if role not in ("user", "assistant"):
+                continue
+            if not isinstance(content, str):
+                continue
+            if not content.strip():
+                continue
+            yield role, content
 
     def to_markdown(self) -> str:
         """Export retained dialogue without including structured tool data."""
@@ -274,10 +305,14 @@ def fork_session(saved: SavedSession, before_turn: int) -> str:
 
 
 def common_message_prefix(left: list[dict], right: list[dict]) -> int:
-    for index, (left_message, right_message) in enumerate(zip(left, right)):
-        if json.dumps(left_message, sort_keys=True) != json.dumps(right_message, sort_keys=True):
+    # ── 去糖：把 for index, (l, r) in enumerate(zip(...)) 拆成显式索引循环 ──
+    limit = min(len(left), len(right))
+    for index in range(limit):
+        left_json = json.dumps(left[index], sort_keys=True)
+        right_json = json.dumps(right[index], sort_keys=True)
+        if left_json != right_json:
             return index
-    return min(len(left), len(right))
+    return limit
 
 
 _FILE_TOOLS = frozenset({"read_file", "write_file", "edit_file"})
@@ -552,9 +587,20 @@ def list_sessions(
             continue
 
         if search_content:
-            if not any(query in content.casefold() for _, content in saved.retained_dialogue()):
+            # ── 去糖：把 any(query in content.casefold() for _, content in ...) 拆成显式循环 ──
+            matched = False
+            for role, content in saved.retained_dialogue():
+                if query in content.casefold():
+                    matched = True
+                    break
+            if not matched:
                 continue
-            preview = next((content[:80] for role, content in saved.retained_dialogue() if role == "user"), "")
+            # ── 去糖：把 next((content[:80] for role, content in ... if role == "user"), "") 拆成显式查找 ──
+            preview = ""
+            for role, content in saved.retained_dialogue():
+                if role == "user":
+                    preview = content[:80]
+                    break
         else:
             preview = ""
             for message in saved.messages:
@@ -562,8 +608,16 @@ def list_sessions(
                 if message["role"] == "user" and isinstance(content, str) and content:
                     preview = content[:80]
                     break
-            if query and not any(query in field.casefold() for field in (f.stem, saved.model, preview, saved.title or "")):
-                continue
+            if query:
+                # ── 去糖：把 any(query in field.casefold() for field in (...)) 拆成显式循环 ──
+                fields_to_check = (f.stem, saved.model, preview, saved.title or "")
+                query_matched = False
+                for field in fields_to_check:
+                    if query in field.casefold():
+                        query_matched = True
+                        break
+                if not query_matched:
+                    continue
         record = {"id": f.stem}
         if saved.title is not None:
             record["title"] = saved.title
