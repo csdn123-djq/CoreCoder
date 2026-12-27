@@ -23,17 +23,30 @@ class HTTPMCPClient(MCPClient):
             raise MCPError("MCP url must be a string")
         try:
             self._url = urlsplit(url)
-            if (self._url.scheme not in {"http", "https"} or not self._url.hostname
-                    or self._url.username is not None or self._url.fragment):
+            # ── 去糖：把多行 and/or 链式条件拆成显式分步判断 ──
+            scheme_ok = self._url.scheme in {"http", "https"}
+            has_hostname = self._url.hostname is not None
+            no_username = self._url.username is None
+            no_fragment = not self._url.fragment
+            if not (scheme_ok and has_hostname and no_username and no_fragment):
                 raise ValueError
             _ = self._url.port  # the property validates the port range
         except ValueError as e:
             raise MCPError("MCP url must be an absolute http or https URL with a valid port") from e
-        if headers is not None and (not isinstance(headers, dict) or not all(
-            isinstance(k, str) and isinstance(v, str) for k, v in headers.items()
-        )):
-            raise MCPError("MCP headers must map strings to strings")
-        self._headers = {k: v for k, v in (headers or {}).items() if k.lower() not in _RESERVED_HEADERS}
+        # ── 去糖：把 headers 校验拆成显式循环 + all(isinstance(k,str) and isinstance(v,str) ...) ──
+        if headers is not None:
+            if not isinstance(headers, dict):
+                raise MCPError("MCP headers must map strings to strings")
+            for key, value in headers.items():
+                if not isinstance(key, str) or not isinstance(value, str):
+                    raise MCPError("MCP headers must map strings to strings")
+        # ── 去糖：把字典推导 {k: v for k, v in (headers or {}).items() if k.lower() not in _RESERVED_HEADERS} 拆成显式循环 ──
+        filtered_headers = {}
+        source_headers = headers if headers is not None else {}
+        for key, value in source_headers.items():
+            if key.lower() not in _RESERVED_HEADERS:
+                filtered_headers[key] = value
+        self._headers = filtered_headers
         super().__init__(name, "")
 
     def _start(self):
@@ -74,7 +87,10 @@ class HTTPMCPClient(MCPClient):
         self._post({"jsonrpc": "2.0", "method": method, "params": params or {}}, timeout, generation)
 
     def _http_headers(self):
-        headers = {**self._headers, "Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+        # ── 去糖：把 {**self._headers, "Content-Type": ..., "Accept": ...} 字典解包拆成显式 copy + update ──
+        headers = dict(self._headers)
+        headers["Content-Type"] = "application/json"
+        headers["Accept"] = "application/json, text/event-stream"
         if self._session_id:
             headers["Mcp-Session-Id"] = self._session_id
         if self._protocol_version:
@@ -109,25 +125,46 @@ class HTTPMCPClient(MCPClient):
                 for reply in _messages(response, deadline):
                     if not isinstance(reply, dict):
                         raise MCPError("MCP HTTP response must be a JSON object")
-                    if ("id" in msg and not isinstance(reply.get("id"), bool) and reply.get("id") == msg["id"]
-                            and ("result" in reply or "error" in reply)):
-                        if (reply.get("jsonrpc") != "2.0" or ("result" in reply) == ("error" in reply)
-                                or not isinstance(reply.get("result", reply.get("error")), dict)):
-                            raise MCPError("MCP HTTP response has an invalid JSON-RPC result or error")
-                        with self._cond:
-                            if generation is not self._generation:
-                                raise MCPError("MCP session changed while the request was in flight")
-                            if msg["method"] == "initialize":
-                                session = response.getheader("Mcp-Session-Id")
-                                if session is not None and (not session or not all("!" <= ch <= "~" for ch in session)):
+                    # ── 去糖：把多行链式 and/or 条件拆成显式分步判断 ──
+                    msg_has_id = "id" in msg
+                    reply_id = reply.get("id")
+                    reply_id_not_bool = not isinstance(reply_id, bool)
+                    reply_id_matches = reply_id == msg["id"]
+                    reply_has_result_or_error = ("result" in reply) or ("error" in reply)
+                    if not (msg_has_id and reply_id_not_bool and reply_id_matches and reply_has_result_or_error):
+                        continue
+                    # ── 去糖：把 ("result" in reply) == ("error" in reply) 互斥判断拆成显式 ──
+                    has_result = "result" in reply
+                    has_error = "error" in reply
+                    if reply.get("jsonrpc") != "2.0" or has_result == has_error:
+                        raise MCPError("MCP HTTP response has an invalid JSON-RPC result or error")
+                    result_or_error = reply.get("result", reply.get("error"))
+                    if not isinstance(result_or_error, dict):
+                        raise MCPError("MCP HTTP response has an invalid JSON-RPC result or error")
+                    with self._cond:
+                        if generation is not self._generation:
+                            raise MCPError("MCP session changed while the request was in flight")
+                        if msg["method"] == "initialize":
+                            session = response.getheader("Mcp-Session-Id")
+                            if session is not None:
+                                # ── 去糖：把 not session or not all("!" <= ch <= "~" for ch in session) 拆成显式循环 ──
+                                session_invalid = not session
+                                if not session_invalid:
+                                    for ch in session:
+                                        if not ("!" <= ch <= "~"):
+                                            session_invalid = True
+                                            break
+                                if session_invalid:
                                     raise MCPError("MCP HTTP response has an invalid session ID")
                                 self._session_id = session
-                        return reply
+                    return reply
                 raise MCPError("MCP HTTP response ended without a matching reply")
         except (MCPError, OSError, ValueError, http.client.HTTPException) as e:
-            timed_out = isinstance(e, TimeoutError) or (
-                isinstance(e, MCPError) and ("timed out" in str(e) or "TimeoutError" in str(e))
-            )
+            # ── 去糖：把 isinstance(e, TimeoutError) or (isinstance(e, MCPError) and ...) 链式判断拆成显式分步 ──
+            is_timeout = isinstance(e, TimeoutError)
+            is_mcp_error = isinstance(e, MCPError)
+            mcp_error_mentions_timeout = is_mcp_error and ("timed out" in str(e) or "TimeoutError" in str(e))
+            timed_out = is_timeout or mcp_error_mentions_timeout
             with self._cond:
                 can_cancel = generation is self._generation
             if timed_out and request_sent and can_cancel and "id" in msg and msg["method"] != "initialize":
@@ -141,7 +178,11 @@ class HTTPMCPClient(MCPClient):
                     )
                 except (MCPError, OSError, ValueError, http.client.HTTPException) as cancel_error:
                     log.debug("MCP cancellation on %r was not accepted: %s", self.name, cancel_error)
-            failure = e if isinstance(e, MCPError) else MCPError(f"MCP HTTP transport failed ({type(e).__name__})")
+            # ── 去糖：把 failure = e if isinstance(e, MCPError) else MCPError(...) 三元拆成显式 if/else ──
+            if isinstance(e, MCPError):
+                failure = e
+            else:
+                failure = MCPError(f"MCP HTTP transport failed ({type(e).__name__})")
             with self._cond:
                 if generation is self._generation:
                     self._dead = failure
@@ -202,14 +243,22 @@ def _lines(chunks):
         chunk = pending + chunk
         previous_cr = chunk.endswith(b"\r")
         lines = chunk.splitlines(keepends=True)
-        pending = lines.pop() if not lines[-1].endswith((b"\r", b"\n")) else b""
+        # ── 去糖：把 pending = lines.pop() if not lines[-1].endswith(...) else b"" 三元拆成显式 if/else ──
+        if not lines[-1].endswith((b"\r", b"\n")):
+            pending = lines.pop()
+        else:
+            pending = b""
         for line in lines:
             if first:
                 line = line.removeprefix(b"\xef\xbb\xbf")
                 first = False
             yield line.rstrip(b"\r\n")
     if pending:
-        yield pending.removeprefix(b"\xef\xbb\xbf") if first else pending
+        # ── 去糖：把 pending.removeprefix(...) if first else pending 三元拆成显式 if/else ──
+        if first:
+            yield pending.removeprefix(b"\xef\xbb\xbf")
+        else:
+            yield pending
 
 
 def _messages(response, deadline):

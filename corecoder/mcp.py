@@ -63,11 +63,15 @@ class MCPClient:
 
     def _start(self):
         """Spawn the server and run the startup handshake."""
+        # ── 去糖：把 {**os.environ, **(self._env or {})} 解包合并拆成显式 dict copy + update ──
+        merged_env = dict(os.environ)
+        if self._env:
+            merged_env.update(self._env)
         self._proc = subprocess.Popen(
             [self._command, *self._args],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            env={**os.environ, **(self._env or {})},  # servers inherit the user env, config overrides
+            env=merged_env,  # servers inherit the user env, config overrides
             encoding="utf-8",
             errors="replace",
             bufsize=1,  # line buffered: the transport is newline-delimited JSON
@@ -104,12 +108,23 @@ class MCPClient:
             raise MCPError("MCP prompts capability must be an object")
         self._notify("notifications/initialized")
         # Keep legacy tools-only servers working, without requiring tools on a resource server.
-        listed = self._list_tools() if "tools" in capabilities or not (resources or prompts) else []
+        # ── 去糖：把三元 listed = X if cond else Y 拆成显式 if/else ──
+        if "tools" in capabilities or not (resources or prompts):
+            listed = self._list_tools()
+        else:
+            listed = []
         self.tools = [MCPTool(self, t) for t in listed]
         if resources:
-            self.tools.append(MCPResourceTool(self, {tool.name for tool in self.tools}))
+            # ── 去糖：把 {tool.name for tool in self.tools} set 推导拆成显式循环 ──
+            existing_names = set()
+            for tool in self.tools:
+                existing_names.add(tool.name)
+            self.tools.append(MCPResourceTool(self, existing_names))
         if prompts:
-            self.tools.append(MCPPromptTool(self, {tool.name for tool in self.tools}))
+            existing_names = set()
+            for tool in self.tools:
+                existing_names.add(tool.name)
+            self.tools.append(MCPPromptTool(self, existing_names))
 
     def _list_tools(self) -> list[dict]:
         """Collect every tools/list page, rejecting malformed or repeating cursors."""
@@ -151,10 +166,18 @@ class MCPClient:
     def call_tool(self, tool_name: str, arguments: dict) -> str:
         """Run one remote tool and return its text content."""
         result = self._request("tools/call", {"name": tool_name, "arguments": arguments}, self.call_timeout)
-        text = "\n".join(part.get("text", "") for part in result.get("content", []) if part.get("type") == "text")
+        # ── 去糖：把 "\n".join(part.get("text","") for part in ... if part.get("type")=="text") 生成器拆成显式循环 ──
+        text_parts = []
+        for part in result.get("content", []):
+            if part.get("type") == "text":
+                text_parts.append(part.get("text", ""))
+        text = "\n".join(text_parts)
         if result.get("isError"):
             raise MCPError(text or f"{tool_name} reported an error")
-        return text or json.dumps(result)  # non-text content: hand the model the raw result
+        # ── 去糖：把 text or json.dumps(result) 隐式真值兜底拆成显式判断 ──
+        if text:
+            return text
+        return json.dumps(result)  # non-text content: hand the model the raw result
 
     def close(self):
         """Shut the server down. Safe to call twice."""
@@ -311,13 +334,21 @@ class MCPResourceTool(Tool):
         key = {"list": "resources", "templates": "resourceTemplates", "read": "contents"}[action]
         if not isinstance(result, dict) or not isinstance(result.get(key), list):
             raise MCPError(f"MCP resource {key} must be an array")
-        if not all(isinstance(item, dict) for item in result[key]):
-            raise MCPError(f"MCP resource {key} must contain objects")
+        # ── 去糖：把 all(isinstance(item, dict) for item in result[key]) 拆成显式循环 ──
+        for item in result[key]:
+            if not isinstance(item, dict):
+                raise MCPError(f"MCP resource {key} must contain objects")
         if action == "read":
-            if any("blob" in item for item in result[key]):
-                raise MCPError("binary MCP resources are not supported; use a text resource")
-            if not all(isinstance(item.get("uri"), str) and isinstance(item.get("text"), str) for item in result[key]):
-                raise MCPError("MCP resource contents must contain uri and text strings")
+            # ── 去糖：把 any("blob" in item for item in result[key]) 拆成显式循环 ──
+            for item in result[key]:
+                if "blob" in item:
+                    raise MCPError("binary MCP resources are not supported; use a text resource")
+            # ── 去糖：把 all(isinstance(item.get("uri"), str) and isinstance(item.get("text"), str) for item in ...) 拆成显式循环 ──
+            for item in result[key]:
+                uri = item.get("uri")
+                text = item.get("text")
+                if not isinstance(uri, str) or not isinstance(text, str):
+                    raise MCPError("MCP resource contents must contain uri and text strings")
         text = json.dumps(result, ensure_ascii=False)
         if len(text) > _RESOURCE_RESULT_LIMIT:
             raise MCPError("MCP resource result exceeds the 32,768 character limit")
@@ -382,8 +413,10 @@ class MCPPromptTool(Tool):
         key = "prompts" if action == "list" else "messages"
         if not isinstance(result, dict) or not isinstance(result.get(key), list):
             raise MCPError(f"MCP prompt {key} must be an array")
-        if not all(isinstance(item, dict) for item in result[key]):
-            raise MCPError(f"MCP prompt {key} must contain objects")
+        # ── 去糖：把 all(isinstance(item, dict) for item in result[key]) 拆成显式循环 ──
+        for item in result[key]:
+            if not isinstance(item, dict):
+                raise MCPError(f"MCP prompt {key} must contain objects")
         if action == "get":
             for message in result[key]:
                 content = message.get("content", {})
