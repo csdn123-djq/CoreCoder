@@ -13,9 +13,15 @@ def test_default_session_ids_do_not_collide(tmp_path, monkeypatch):
     monkeypatch.setattr(session_module, "SESSIONS_DIR", tmp_path)
 
     first_id = save_session([{"role": "user", "content": "first"}], "model-a")
+    print(f"\n[测试1] 第一次存盘 → id={first_id!r}")
     second_id = save_session([{"role": "user", "content": "second"}], "model-b")
+    print(f"[测试1] 第二次存盘 → id={second_id!r}")
 
     assert first_id != second_id
+    loaded1 = load_session(first_id)
+    print(f"[测试1] load({first_id!r}) → model={loaded1[1]!r}, 消息数={len(loaded1[0])}")
+    loaded2 = load_session(second_id)
+    print(f"[测试1] load({second_id!r}) → model={loaded2[1]!r}, 消息数={len(loaded2[0])}")
     assert load_session(first_id) == (
         [{"role": "user", "content": "first"}],
         "model-a",
@@ -64,11 +70,16 @@ def test_successful_save_replaces_the_complete_session(tmp_path, monkeypatch):
 def test_session_id_path_traversal_is_neutralized(tmp_path, monkeypatch):
     monkeypatch.setattr(session_module, "SESSIONS_DIR", tmp_path)
 
-    sid = save_session([{"role": "user", "content": "x"}], "m", "../../etc/passwd")
+    malicious = "../../etc/passwd"
+    sid = save_session([{"role": "user", "content": "x"}], "m", malicious)
+    print(f"\n[安全测试] 恶意输入={malicious!r} → 规范化后id={sid!r}")
+    print(f"[安全测试] 实际落点={tmp_path / f'{sid}.json'}")
 
     assert sid == "passwd"
     assert (tmp_path / "passwd.json").exists()
     # the same traversal string round-trips through the parent-dir boundary check
+    loaded = load_session(malicious)
+    print(f"[安全测试] 再次用恶意字符串load({malicious!r}) → 成功读到model={loaded[1]!r}")
     assert load_session("../../etc/passwd") == ([{"role": "user", "content": "x"}], "m")
 
 
@@ -102,7 +113,9 @@ def test_corrupt_session_file_returns_none(tmp_path, monkeypatch):
     monkeypatch.setattr(session_module, "SESSIONS_DIR", tmp_path)
 
     (tmp_path / "broken.json").write_text("{ not valid json", encoding="utf-8")
-
+    print(f"\n[坏文件测试] 写入截断JSON: {{ not valid json")
+    result = load_session("broken")
+    print(f"[坏文件测试] load('broken') → {result!r}  (期望None=安静降级)")
     assert load_session("broken") is None
 
 

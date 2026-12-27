@@ -18,6 +18,8 @@ from tempfile import NamedTemporaryFile, mkdtemp
 
 from .context import ContextManager
 
+log = logging.getLogger(__name__)
+
 SESSIONS_DIR = Path.home() / ".corecoder" / "sessions"
 _SAFE_SESSION_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _MAX_SESSION_ID_LEN = 100  # keep filenames comfortably under the OS limit
@@ -44,7 +46,9 @@ def _validate_session_title(title: str) -> str | None:
 
 def _normalize_session_id(session_id: str | None) -> str:
     if not session_id:
-        return _new_session_id()
+        new_id = _new_session_id()
+        log.debug("[normalize] 空输入 → 自动生成: %s", new_id)
+        return new_id
 
     normalized = session_id.strip()
     unified = normalized.replace("\\", "/")
@@ -54,19 +58,32 @@ def _normalize_session_id(session_id: str | None) -> str:
         trimmed = cleaned[:_MAX_SESSION_ID_LEN]
         cleaned = trimmed.strip(".-_")
     if cleaned:
+        log.debug(
+            "[normalize] 输入=%r → strip=%r → 反斜杠归一=%r → 取末段=%r → 正则清洗=%r → 最终=%r",
+            session_id, normalized, unified, last_segment, cleaned, cleaned,
+        )
         return cleaned
-    return _new_session_id()
+    fallback = _new_session_id()
+    log.debug("[normalize] 清洗后为空 %r → 回退自动生成: %s", cleaned, fallback)
+    return fallback
 
 
 def _new_session_id() -> str:
+    #格式化SessionId： YY-MM-DD-HH-MM-SS
     return f"session_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:8]}"
 
 
 def _session_path(session_id: str) -> Path:
-    path = (SESSIONS_DIR / f"{_normalize_session_id(session_id)}.json").resolve()
+    normalized = _normalize_session_id(session_id)
+    path = (SESSIONS_DIR / f"{normalized}.json").resolve()
     root = SESSIONS_DIR.resolve()
     if root != path.parent:
+        log.warning(
+            "[session_path] 路径穿越拦截: 输入=%r → 规范化=%r → 落点=%r → root=%r",
+            session_id, normalized, path, root,
+        )
         raise ValueError("Invalid session id")
+    log.debug("[session_path] %r → %r", session_id, path)
     return path
 
 
@@ -186,10 +203,19 @@ def save_session(
     cwd: str | None = None, usage: SessionUsage | None = None,
 ) -> str:
     """Save conversation to disk. Returns the session ID."""
-    return _write_session(
-        messages, model, _normalize_session_id(session_id), create_only=False,
+    #序列化sessionId
+    sid = _normalize_session_id(session_id)
+    log.info(
+        "[save] 开始: id=%r model=%r 消息数=%d cwd=%r usage=%s",
+        sid, model, len(messages), cwd,
+        f"prompt={usage.prompt_tokens} completion={usage.completion_tokens}" if usage else None,
+    )
+    result = _write_session(
+        messages, model, sid, create_only=False,
         cwd=cwd, usage=usage,
     )
+    log.info("[save] 完成: id=%r", result)
+    return result
 
 
 def _write_session(
@@ -234,6 +260,10 @@ def _write_session(
         data["usage"] = _serialize_usage(usage)
 
     payload = json.dumps(data, ensure_ascii=False, indent=2)
+    log.debug(
+        "[_write_session] 序列化完成: id=%r payload大小=%d字节 create_only=%s",
+        session_id, len(payload), create_only,
+    )
     staged = None
     try:
         with NamedTemporaryFile(
@@ -244,17 +274,21 @@ def _write_session(
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
+        log.debug("[_write_session] 临时文件已落盘并fsync: %s", staged)
         if create_only:
             os.link(staged, path)  # publish the complete file without replacing an existing name
+            log.debug("[_write_session] create_only: 硬链接 %s → %s", staged, path)
         else:
             staged.replace(path)
             staged = None
+            log.info("[_write_session] 原子替换完成: %s", path)
     finally:
         if staged is not None:
             try:
                 staged.unlink(missing_ok=True)
+                log.debug("[_write_session] 清理临时文件: %s", staged)
             except OSError:
-                logging.getLogger(__name__).warning("Could not remove temporary session file")
+                log.warning("Could not remove temporary session file")
     return session_id
 
 
@@ -508,12 +542,19 @@ class SessionFormatError(ValueError):
 def read_session(session_id: str) -> SavedSession:
     """Read a session without changing it; raise OSError or ValueError on failure."""
     path = _session_path(session_id)
-    data = json.loads(path.read_text(encoding="utf-8"))
+    log.debug("[read_session] 读取: %s", path)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        log.warning("[read_session] 读取/解析失败: id=%r 错误=%s", session_id, e)
+        raise
     if not isinstance(data, dict):
+        log.warning("[read_session] 顶层不是dict: id=%r 实际类型=%s", session_id, type(data).__name__)
         raise SessionFormatError("Expected a session object")
 
     model = data.get("model")
     if not isinstance(model, str) or not model.strip():
+        log.warning("[read_session] model字段非法: id=%r model=%r", session_id, model)
         raise SessionFormatError("Expected a model name")
 
     messages = data.get("messages")
@@ -521,6 +562,7 @@ def read_session(session_id: str) -> SavedSession:
         not isinstance(message, dict) or not isinstance(message.get("role"), str) or not message["role"].strip()
         for message in messages
     ):
+        log.warning("[read_session] messages字段非法: id=%r 消息数=%s", session_id, len(messages) if isinstance(messages, list) else type(messages).__name__)
         raise SessionFormatError("Expected messages with roles")
 
     saved_at = data.get("saved_at")
@@ -536,6 +578,10 @@ def read_session(session_id: str) -> SavedSession:
     usage = _parse_usage(data.get("usage"))
     if usage is not None and not usage.models and usage.total_tokens:
         usage = SessionUsage(usage.prompt_tokens, usage.completion_tokens, {model: (usage.prompt_tokens, usage.completion_tokens)})
+    log.info(
+        "[read_session] 成功: id=%r model=%r 消息数=%d title=%s pinned=%s",
+        session_id, model, len(messages), title, pinned_at is not None,
+    )
     return SavedSession(
         path.stem, model, saved_at if isinstance(saved_at, str) and saved_at else "?", messages,
         cwd if isinstance(cwd, str) else None,
@@ -569,8 +615,10 @@ def load_session(session_id: str) -> tuple[list[dict], str] | None:
     """Load a saved session. Returns (messages, model) or None."""
     try:
         saved = read_session(session_id)
-    except (ValueError, OSError):
+    except (ValueError, OSError) as e:
+        log.info("[load_session] 续聊失败，安静返回None: id=%r 错误=%s", session_id, e)
         return None
+    log.info("[load_session] 续聊成功: id=%r model=%r 消息数=%d", session_id, saved.model, len(saved.messages))
     return saved.messages, saved.model
 
 
