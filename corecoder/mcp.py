@@ -36,9 +36,16 @@ _RESOURCE_RESULT_LIMIT = 32_768  # characters returned to the agent per resource
 
 """
 1. mcp -> cli -> llm -> llm.chat的整个流程
-- 配置层（`~/.corecoder/mcp.json` ）→ 传输层（`MCPClient` stdio /`HTTPMCPClient` HTTP）→ 适配层（`MCPTool` /`MCPResourceTool` /`MCPPromptTool` ），capabilities 决定挂哪些适配层。
-- 组装 ：`load_mcp_tools()` 启动握手发现工具 → cli.py:528 与内置工具平铺合并 → 每轮循环`_tool_schemas()` 转成 OpenAI function schema → 随`tools=` 发给 LLM。
-- LLM 识别 ：协议边界完全同构——LLM 只看到一串 function，`mcp__` 前缀仅为防查表冲突， 它并不知道 MCP 存在 
+- 配置层（`~/.corecoder/mcp.json` ）
+→ 传输层（`MCPClient` stdio /`HTTPMCPClient` HTTP）
+→ 适配层（`MCPTool` /`MCPResourceTool` /`MCPPromptTool` ），capabilities 决定挂哪些适配层。
+- 组装 ：
+`load_mcp_tools()` 启动握手发现工具 
+→ cli.py:528 与内置工具平铺合并
+→ 每轮循环`_tool_schemas()` 转成 OpenAI function schema
+→ 随`tools=` 发给 LLM。
+- LLM 识别 ：协议边界完全同构——LLM 只看到一串 function，
+`mcp__` 前缀仅为防查表冲突， 它并不知道 MCP 存在 
 
 """
 class MCPError(RuntimeError):
