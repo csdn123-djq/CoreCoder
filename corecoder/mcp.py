@@ -90,6 +90,7 @@ class MCPClient:
             bufsize=1,  # line buffered: the transport is newline-delimited JSON
         )
         log.info("MCP server %r: spawned subprocess pid=%s (%s %s)", self.name, self._proc.pid, self._command, self._args)
+    # 守护线程 监听 SSE信息
         threading.Thread(target=self._read_loop, args=(self._proc,), daemon=True).start()
         with self._cond:
             self._dead = None  # a fresh process starts clean
@@ -103,6 +104,7 @@ class MCPClient:
             raise
 
     def _initialize(self):
+        # 发起initialize： 初始化
         initialized = self._request(
             "initialize",
             {
@@ -125,6 +127,7 @@ class MCPClient:
         # Keep legacy tools-only servers working, without requiring tools on a resource server.
         # ── 去糖：把三元 listed = X if cond else Y 拆成显式 if/else ──
         if "tools" in capabilities or not (resources or prompts):
+            #获取json文件下的tool工具
             listed = self._list_tools()
         else:
             listed = []
@@ -135,7 +138,7 @@ class MCPClient:
             len(self.tools), [t.name for t in self.tools],
         )
         if resources:
-            # ── 去糖：把 {tool.name for tool in self.tools} set 推导拆成显式循环 ──
+            # 添加 prompt和resource的说明
             existing_names = set()
             for tool in self.tools:
                 existing_names.add(tool.name)
@@ -153,6 +156,7 @@ class MCPClient:
         seen: set[str] = set()
         for _ in range(MAX_TOOL_PAGES):
             params = {} if cursor is None else {"cursor": cursor}
+            # 发起request：询问工具tools列表
             listed = self._request("tools/list", params, INIT_TIMEOUT)
             if not isinstance(listed, dict) or not isinstance(listed.get("tools", []), list):
                 raise MCPError("MCP tools/list must return a tools list")
@@ -191,8 +195,8 @@ class MCPClient:
     def call_tool(self, tool_name: str, arguments: dict) -> str:
         """Run one remote tool and return its text content."""
         log.debug("MCP server %r: tools/call %s args=%s", self.name, tool_name, arguments)
+        # 发起请求tool/call： 获取mcp的结果
         result = self._request("tools/call", {"name": tool_name, "arguments": arguments}, self.call_timeout)
-        # ── 去糖：把 "\n".join(part.get("text","") for part in ... if part.get("type")=="text") 生成器拆成显式循环 ──
         text_parts = []
         for part in result.get("content", []):
             if part.get("type") == "text":
@@ -201,10 +205,9 @@ class MCPClient:
         if result.get("isError"):
             log.warning("MCP server %r: tool %s reported isError: %s", self.name, tool_name, text)
             raise MCPError(text or f"{tool_name} reported an error")
-        # ── 去糖：把 text or json.dumps(result) 隐式真值兜底拆成显式判断 ──
         if text:
             return text
-        return json.dumps(result)  # non-text content: hand the model the raw result
+        return json.dumps(result)
 
     def close(self):
         """Shut the server down. Safe to call twice."""
@@ -226,6 +229,7 @@ class MCPClient:
         except MCPError:
             pass  # a notification has no reply to lose; the next request meets the dead server
 
+#发起请求，并且获取result
     def _request(self, method: str, params: dict, timeout: float) -> dict:
         with self._cond:
             if self._dead is not None:
@@ -240,6 +244,7 @@ class MCPClient:
             self._write({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
             deadline = time.monotonic() + timeout
             with self._cond:
+                # 超时处理
                 while req_id not in self._responses:
                     if self._dead is not None:
                         raise self._dead
@@ -466,7 +471,7 @@ class MCPPromptTool(Tool):
 
 _live_clients: list[MCPClient] = []
 
-
+# 加载mcp工具：
 def load_mcp_tools(path: Path = CONFIG_FILE) -> list[Tool]:
     """Start the configured servers and return their tools. A missing file
     means no MCP; a broken file or a server that won't start gets one clear
@@ -484,6 +489,7 @@ def load_mcp_tools(path: Path = CONFIG_FILE) -> list[Tool]:
     tools: list[Tool] = []
     for name, spec in servers.items():
         try:
+            #分类处理
             if "url" in spec:
                 from .mcp_http import HTTPMCPClient
 
