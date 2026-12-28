@@ -32,16 +32,22 @@ class Hooks:
         self.post = post
 
     def __bool__(self):
-        return bool(self.pre or self.post)
+        if self.pre or self.post:
+            return True
+        return False
 
-    def run_pre(self, tool_name: str, tool_input: dict) -> str | None:
+    def run_pre(self, tool_name: str, tool_input: dict):
         """Fire matching PreToolUse hooks. A string return blocks the call and
         is what the model gets as the tool result; None means carry on."""
         payload = {"tool_name": tool_name, "tool_input": tool_input}
         for hook in self.pre:
             out = _fire(hook, payload)
-            if out is not None and out.returncode == 2:
-                reason = out.stderr.strip() or "no reason given"
+            if out is None:
+                continue
+            if out.returncode == 2:
+                reason = out.stderr.strip()
+                if not reason:
+                    reason = "no reason given"
                 return "Blocked by hook: " + reason
         return None
 
@@ -55,11 +61,17 @@ class Hooks:
 def _valid_hooks(entries: object) -> list[dict]:
     if not isinstance(entries, list):
         return []
-    return [
-        h for h in entries
-        if isinstance(h, dict) and isinstance(h.get("command"), str) and h["command"]
-        and isinstance(h.get("matcher", ""), str)
-    ]
+    valid = []
+    for h in entries:
+        if not isinstance(h, dict):
+            continue
+        command = h.get("command")
+        if not isinstance(command, str) or not command:
+            continue
+        if not isinstance(h.get("matcher", ""), str):
+            continue
+        valid.append(h)
+    return valid
 
 
 def load_hooks(path: Path = HOOKS_FILE) -> Hooks:
@@ -87,7 +99,7 @@ def _fire(hook: dict, payload: dict):
     command = hook.get("command")
     if not isinstance(matcher, str) or not isinstance(command, str) or not command:
         return None
-    if matcher not in ("", "*", payload["tool_name"]):
+    if matcher != "" and matcher != "*" and matcher != payload["tool_name"]:
         return None
     try:
         proc = run_shell(
@@ -97,7 +109,7 @@ def _fire(hook: dict, payload: dict):
     except (subprocess.TimeoutExpired, OSError) as e:
         log.warning("hook skipped (%s): %s", e.__class__.__name__, command)
         return None
-    if proc.returncode not in (0, 2):
+    if proc.returncode != 0 and proc.returncode != 2:
         log.warning("hook exited %d, skipped: %s", proc.returncode, command)
         return None
     return proc

@@ -29,6 +29,8 @@ def _agent(tmp_path, hooks, permission=None):
 
 
 def test_pre_hook_blocks_with_reason_and_the_tool_never_runs(tmp_path):
+    # 场景: PreToolUse 钩子 exit 2 否决工具调用,stderr 作为原因回传给模型,
+    #       工具不执行、权限确认不触发、agent 循环正常存活
     blocker = tmp_path / "blocker.sh"
     blocker.write_text("#!/bin/sh\necho 'writes are frozen today' >&2\nexit 2\n")
     asked = []
@@ -47,6 +49,7 @@ def test_pre_hook_blocks_with_reason_and_the_tool_never_runs(tmp_path):
 
 
 def test_pre_hook_passing_lets_the_call_through(tmp_path):
+    # 场景: PreToolUse 钩子 exit 0 通过,工具调用放行并正常执行
     agent = _agent(tmp_path, Hooks(pre=[{"matcher": "", "command": "true"}], post=[]))
 
     assert agent.chat("go") == "done"
@@ -54,6 +57,8 @@ def test_pre_hook_passing_lets_the_call_through(tmp_path):
 
 
 def test_post_hook_observes_the_finished_call(tmp_path):
+    # 场景: PostToolUse 钩子在工具执行后触发,stdin 收到调用 JSON(含
+    #       tool_name 与 tool_response),只能观察不能拦截
     marker = tmp_path / "seen.jsonl"
     agent = _agent(tmp_path, Hooks(pre=[], post=[{"matcher": "*", "command": f"cat >> {marker}"}]))
 
@@ -64,6 +69,8 @@ def test_post_hook_observes_the_finished_call(tmp_path):
 
 
 def test_matcher_scopes_a_hook_to_one_tool(tmp_path):
+    # 场景: matcher 精确匹配 "bash" 时,不匹配 write_file 的调用,
+    #       钩子被跳过、工具正常执行
     # a bash-only veto must not touch a write_file call
     cmd = "echo blocked >&2; exit 2"
     agent = _agent(tmp_path, Hooks(pre=[{"matcher": "bash", "command": cmd}], post=[]))
@@ -73,6 +80,7 @@ def test_matcher_scopes_a_hook_to_one_tool(tmp_path):
 
 
 def test_missing_hooks_file_means_no_hooks(tmp_path, caplog):
+    # 场景: hooks.json 不存在,加载结果为空钩子且不产生任何警告日志
     with caplog.at_level(logging.WARNING):
         hooks = load_hooks(tmp_path / "nope.json")
     assert not hooks
@@ -80,6 +88,8 @@ def test_missing_hooks_file_means_no_hooks(tmp_path, caplog):
 
 
 def test_broken_hooks_file_is_ignored_with_one_warning(tmp_path, caplog):
+    # 场景: hooks.json 是非法 JSON,加载忽略该文件,只记录一条
+    #       "ignoring" 警告,结果为空钩子
     bad = tmp_path / "hooks.json"
     bad.write_text("{not json")
     with caplog.at_level(logging.WARNING):
@@ -90,6 +100,8 @@ def test_broken_hooks_file_is_ignored_with_one_warning(tmp_path, caplog):
 
 
 def test_failing_hook_is_skipped_with_a_warning(tmp_path, caplog):
+    # 场景: 钩子 exit 1(非 0 非 2)被跳过并记一条警告,采用 fail-open
+    #       策略放行工具调用
     agent = _agent(tmp_path, Hooks(pre=[{"matcher": "*", "command": "exit 1"}], post=[]))
     with caplog.at_level(logging.WARNING):
         assert agent.chat("go") == "done"
@@ -98,6 +110,8 @@ def test_failing_hook_is_skipped_with_a_warning(tmp_path, caplog):
 
 
 def test_slow_hook_times_out_and_is_skipped(tmp_path, caplog, monkeypatch):
+    # 场景: 钩子超时(sleep 5 vs TIMEOUT 0.3s)触发 TimeoutExpired,
+    #       被跳过并记警告,不挂起 agent 循环,工具正常执行
     monkeypatch.setattr("corecoder.hooks.TIMEOUT", 0.3)
     agent = _agent(tmp_path, Hooks(pre=[{"matcher": "*", "command": "sleep 5"}], post=[]))
     with caplog.at_level(logging.WARNING):
@@ -107,6 +121,8 @@ def test_slow_hook_times_out_and_is_skipped(tmp_path, caplog, monkeypatch):
 
 
 def test_hooks_gate_each_call_of_a_parallel_batch(tmp_path):
+    # 场景: 同一轮并行批量的多次工具调用,pre/post 钩子逐个对每次调用
+    #       各触发一次(2 次 pre + 2 次 post),不合并不遗漏
     calls = [
         _write_call("c1", tmp_path / "a.txt"),
         _write_call("c2", tmp_path / "b.txt"),
@@ -129,6 +145,8 @@ def test_hooks_gate_each_call_of_a_parallel_batch(tmp_path):
 
 
 def test_sub_agent_inherits_the_hooks(tmp_path):
+    # 场景: 子 Agent 继承父级钩子配置,write_file 的否决同样作用于
+    #       子 Agent 内部发起的工具调用
     target = tmp_path / "sub.txt"
     agent = Agent(
         llm=ScriptedLLM([
@@ -146,6 +164,9 @@ def test_sub_agent_inherits_the_hooks(tmp_path):
 
 
 def test_malformed_hooks_shapes_are_ignored_with_warning(tmp_path, caplog):
+    # 场景: 配置层畸形数据 —— 顶层为数组(非对象)记一条 ignoring 警告;
+    #       PreToolUse 为 null、条目非 dict、matcher 非字符串、command 非
+    #       字符串/空串均被过滤,仅保留形状合法的钩子条目
     bad_root = tmp_path / "list_hooks.json"
     bad_root.write_text("[]", encoding="utf-8")
     with caplog.at_level(logging.WARNING):
