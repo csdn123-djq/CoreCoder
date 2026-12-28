@@ -28,7 +28,7 @@ log = logging.getLogger(__name__)
 
 CONFIG_FILE = Path.home() / ".corecoder" / "mcp.json"
 PROTOCOL_VERSION = "2025-06-18"
-INIT_TIMEOUT = 15  # seconds for initialize + tools/list at startup
+INIT_TIMEOUT = 180  # seconds for initialize + tools/list at startup  # DEBUG-TEMP: was 15, raise for debugger single-stepping
 CALL_TIMEOUT = 60  # seconds for one tools/call
 MAX_TOOL_PAGES = 100  # bound tools/list pagination from a misbehaving server
 CANCEL_TIMEOUT = 2  # seconds for a best-effort cancellation notification
