@@ -50,6 +50,7 @@ class HTTPMCPClient(MCPClient):
         super().__init__(name, "")
 
     def _start(self):
+        log.info("MCP HTTP server %r: connecting to %s://%s%s", self.name, self._url.scheme, self._url.hostname, self._url.path)
         with self._cond:
             self._generation = object()
             self._session_id = None
@@ -58,6 +59,7 @@ class HTTPMCPClient(MCPClient):
         try:
             self._initialize()
         except BaseException:
+            log.error("MCP HTTP server %r: startup handshake failed", self.name)
             self.close()
             raise
 
@@ -75,10 +77,12 @@ class HTTPMCPClient(MCPClient):
         if method == "initialize":
             version = result.get("protocolVersion")
             if version not in {PROTOCOL_VERSION, "2025-03-26"}:
+                log.warning("MCP HTTP server %r: negotiated unsupported protocol %r", self.name, version)
                 raise MCPError("MCP server negotiated an unsupported protocol version")
             with self._cond:
                 if generation is self._generation:
                     self._protocol_version = version
+            log.info("MCP HTTP server %r: handshake negotiated protocol %s", self.name, version)
         return result
 
     def _notify(self, method: str, params: dict | None = None, timeout: float = INIT_TIMEOUT):
@@ -115,12 +119,15 @@ class HTTPMCPClient(MCPClient):
         deadline = time.monotonic() + timeout
         request_sent = False
         try:
+            log.debug("MCP HTTP %r -> POST %s %s (timeout %gs)", self.name, msg.get("method"), msg.get("id", "(notification)"), timeout)
             conn.request("POST", path, body=json.dumps(msg).encode("utf-8"), headers=headers)
             request_sent = True
             with conn.getresponse() as response:
                 if "id" not in msg and response.status == 202:
+                    log.debug("MCP HTTP %r: %s accepted (202)", self.name, msg["method"])
                     return {}
                 if response.status != 200:
+                    log.warning("MCP HTTP %r: %s -> HTTP %d", self.name, msg.get("method"), response.status)
                     raise MCPError(f"MCP server {self.name!r}: HTTP {response.status}; use /mcp reconnect {self.name}")
                 for reply in _messages(response, deadline):
                     if not isinstance(reply, dict):
@@ -143,6 +150,7 @@ class HTTPMCPClient(MCPClient):
                         raise MCPError("MCP HTTP response has an invalid JSON-RPC result or error")
                     with self._cond:
                         if generation is not self._generation:
+                            log.debug("MCP HTTP %r: reply from stale generation discarded", self.name)
                             raise MCPError("MCP session changed while the request was in flight")
                         if msg["method"] == "initialize":
                             session = response.getheader("Mcp-Session-Id")
@@ -155,8 +163,10 @@ class HTTPMCPClient(MCPClient):
                                             session_invalid = True
                                             break
                                 if session_invalid:
+                                    log.warning("MCP HTTP server %r: invalid session id from server", self.name)
                                     raise MCPError("MCP HTTP response has an invalid session ID")
                                 self._session_id = session
+                                log.info("MCP HTTP server %r: session established %s", self.name, session)
                     return reply
                 raise MCPError("MCP HTTP response ended without a matching reply")
         except (MCPError, OSError, ValueError, http.client.HTTPException) as e:
@@ -185,6 +195,7 @@ class HTTPMCPClient(MCPClient):
                 failure = MCPError(f"MCP HTTP transport failed ({type(e).__name__})")
             with self._cond:
                 if generation is self._generation:
+                    log.warning("MCP HTTP server %r: transport failure marks dead: %s", self.name, failure)
                     self._dead = failure
             if failure is e:
                 raise
@@ -193,6 +204,7 @@ class HTTPMCPClient(MCPClient):
             conn.close()
 
     def close(self):
+        log.info("MCP HTTP server %r: closing session %s", self.name, self._session_id)
         with self._cond:
             session, headers = self._session_id, self._http_headers()
             self._generation = object()
@@ -206,6 +218,7 @@ class HTTPMCPClient(MCPClient):
             conn.request("DELETE", path, headers=headers)
             with conn.getresponse():
                 pass  # best effort; servers may refuse termination with 405
+            log.debug("MCP HTTP server %r: session termination DELETE sent", self.name)
         except (OSError, ValueError, http.client.HTTPException):
             log.debug("MCP server %r session termination failed", self.name)
         finally:

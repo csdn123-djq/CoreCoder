@@ -156,6 +156,7 @@ def load(server, tmp_path, headers=None):
 
 
 def test_url_server_registers_normal_mcp_tools(server, tmp_path):
+    print("\n[test_mcp_http] 场景: HTTP 握手全链路 — 方法序列 + session 头 + Authorization 每次携带")
     _, calls, _, _ = server
     tools = load(server, tmp_path, {"Authorization": "Bearer test-only"})
 
@@ -220,6 +221,7 @@ def test_bad_url_does_not_break_other_servers(server, tmp_path, bad_url):
 
 @pytest.mark.parametrize("mode", ["rpc_error", "invalid_json", "wrong_id", "expired"])
 def test_failed_calls_are_not_replayed(server, tmp_path, mode):
+    print(f"[test_mcp_http] 场景: 调用失败模式={mode!r} → wire 上 tools/call 只出现 1 次（永不重放）")
     _, calls, _, settings = server
     tool, = load(server, tmp_path)
     settings["mode"] = mode
@@ -302,6 +304,7 @@ def test_connect_timeout_does_not_cancel_an_unsent_request(server, tmp_path):
 
 
 def test_old_failure_cannot_poison_reconnected_client(server, tmp_path, capsys):
+    print("[test_mcp_http] 场景: 旧请求迟到 503 不能污染 reconnect 后的新代际（代际防护）")
     _, calls, _, settings = server
     tool, = load(server, tmp_path)
     entered, release = threading.Event(), threading.Event()

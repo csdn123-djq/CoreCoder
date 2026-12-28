@@ -115,6 +115,7 @@ def test_resource_and_template_pagination_preserves_opaque_cursors(resource_conf
 
 @pytest.mark.parametrize("uri", ["docs://guide", "file:///not-a-client-file", "https://must-not-fetch.invalid/reference"])
 def test_read_passes_the_uri_to_the_server_without_dereferencing_it(resource_config, uri):
+    print(f"\n[test_mcp_resources] 场景: URI 透传安全 — client 绝不自行抓取 {uri!r}")
     tool = _resource_tool(resource_config())
 
     result = json.loads(tool.execute(action="read", uri=uri))
@@ -140,6 +141,7 @@ def test_the_agent_receives_resources_as_normal_tool_results(resource_config):
 
 @pytest.mark.parametrize("boundary", ["permission", "plan", "hook"])
 def test_resource_reads_keep_the_existing_consent_plan_and_hook_boundaries(resource_config, boundary):
+    print(f"[test_mcp_resources] 场景: 三道门照常拦资源读 — boundary={boundary!r}")
     tool = _resource_tool(resource_config())
     permission = Permission() if boundary == "permission" else Permission(allow_all=True)
     command = f'"{sys.executable}" -I -c "import sys; sys.stderr.write(\'resources blocked\'); sys.exit(2)"'

@@ -34,7 +34,13 @@ MAX_TOOL_PAGES = 100  # bound tools/list pagination from a misbehaving server
 CANCEL_TIMEOUT = 2  # seconds for a best-effort cancellation notification
 _RESOURCE_RESULT_LIMIT = 32_768  # characters returned to the agent per resource request
 
+"""
+1. mcp -> cli -> llm -> llm.chat的整个流程
+- 配置层（`~/.corecoder/mcp.json` ）→ 传输层（`MCPClient` stdio /`HTTPMCPClient` HTTP）→ 适配层（`MCPTool` /`MCPResourceTool` /`MCPPromptTool` ），capabilities 决定挂哪些适配层。
+- 组装 ：`load_mcp_tools()` 启动握手发现工具 → cli.py:528 与内置工具平铺合并 → 每轮循环`_tool_schemas()` 转成 OpenAI function schema → 随`tools=` 发给 LLM。
+- LLM 识别 ：协议边界完全同构——LLM 只看到一串 function，`mcp__` 前缀仅为防查表冲突， 它并不知道 MCP 存在 
 
+"""
 class MCPError(RuntimeError):
     """Transport or protocol failure talking to one server."""
 
@@ -76,6 +82,7 @@ class MCPClient:
             errors="replace",
             bufsize=1,  # line buffered: the transport is newline-delimited JSON
         )
+        log.info("MCP server %r: spawned subprocess pid=%s (%s %s)", self.name, self._proc.pid, self._command, self._args)
         threading.Thread(target=self._read_loop, args=(self._proc,), daemon=True).start()
         with self._cond:
             self._dead = None  # a fresh process starts clean
@@ -84,6 +91,7 @@ class MCPClient:
         try:
             self._initialize()
         except BaseException:
+            log.error("MCP server %r: startup handshake failed, tearing down", self.name)
             self.close()  # a half-started server must not leak
             raise
 
@@ -114,6 +122,11 @@ class MCPClient:
         else:
             listed = []
         self.tools = [MCPTool(self, t) for t in listed]
+        log.info(
+            "MCP server %r: handshake done (protocol %s, resources=%s, prompts=%s), %d tool(s): %s",
+            self.name, initialized.get("protocolVersion"), resources, prompts,
+            len(self.tools), [t.name for t in self.tools],
+        )
         if resources:
             # ── 去糖：把 {tool.name for tool in self.tools} set 推导拆成显式循环 ──
             existing_names = set()
@@ -139,8 +152,10 @@ class MCPClient:
             tools.extend(listed.get("tools", []))
             next_cursor = listed.get("nextCursor")
             if next_cursor is None:
+                log.debug("MCP server %r: tools/list page %d complete, %d tool(s) total", self.name, len(seen) + 1, len(tools))
                 return tools
             if not isinstance(next_cursor, str) or not next_cursor or next_cursor in seen:
+                log.warning("MCP server %r: tools/list rejected cursor %r (page %d collected)", self.name, next_cursor, len(seen) + 1)
                 raise MCPError("MCP tools/list returned an invalid nextCursor")
             seen.add(next_cursor)
             cursor = next_cursor
@@ -155,16 +170,20 @@ class MCPClient:
         """Start a fresh connection for a dead or hung server and redo the
         handshake. The mcp__ tools the agent already holds route through this
         client, so they work again as soon as the handshake lands."""
+        log.info("MCP server %r: reconnecting (closing old connection first)", self.name)
         self.close()
         try:
             self._start()
+            log.info("MCP server %r: reconnect successful, %d tool(s) live", self.name, len(self.tools))
         except (MCPError, OSError) as e:
+            log.error("MCP server %r: reconnect failed: %s", self.name, e)
             with self._cond:
                 self._dead = e if isinstance(e, MCPError) else MCPError(str(e))
             raise
 
     def call_tool(self, tool_name: str, arguments: dict) -> str:
         """Run one remote tool and return its text content."""
+        log.debug("MCP server %r: tools/call %s args=%s", self.name, tool_name, arguments)
         result = self._request("tools/call", {"name": tool_name, "arguments": arguments}, self.call_timeout)
         # ── 去糖：把 "\n".join(part.get("text","") for part in ... if part.get("type")=="text") 生成器拆成显式循环 ──
         text_parts = []
@@ -173,6 +192,7 @@ class MCPClient:
                 text_parts.append(part.get("text", ""))
         text = "\n".join(text_parts)
         if result.get("isError"):
+            log.warning("MCP server %r: tool %s reported isError: %s", self.name, tool_name, text)
             raise MCPError(text or f"{tool_name} reported an error")
         # ── 去糖：把 text or json.dumps(result) 隐式真值兜底拆成显式判断 ──
         if text:
@@ -209,6 +229,7 @@ class MCPClient:
             self._pending.add(req_id)
         timed_out = False
         try:
+            log.debug("MCP server %r -> %s #%s (timeout %gs)", self.name, method, req_id, timeout)
             self._write({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
             deadline = time.monotonic() + timeout
             with self._cond:
@@ -234,7 +255,9 @@ class MCPClient:
                 self._notify("notifications/cancelled", {"requestId": req_id, "reason": reason}, proc=proc)
             raise MCPError(f"MCP server {self.name!r} gave no answer to {method} in {timeout:g}s")
         if "error" in msg:
+            log.warning("MCP server %r rejected %s #%s: %s", self.name, method, req_id, msg["error"].get("message", msg["error"]))
             raise MCPError(f"MCP server {self.name!r} rejected {method}: {msg['error'].get('message', msg['error'])}")
+        log.debug("MCP server %r <- %s #%s ok", self.name, method, req_id)
         return msg.get("result", {})
 
     def _write(self, msg: dict, proc: subprocess.Popen | None = None):
@@ -258,6 +281,7 @@ class MCPClient:
                     continue  # server notification: nothing here needs an answer
                 with self._cond:
                     if msg["id"] not in self._pending:
+                        log.debug("MCP server %r: late reply for #%s ignored (no waiter)", self.name, msg["id"])
                         continue  # a timed-out or already completed request has no waiter
                     self._responses[msg["id"]] = msg
                     self._cond.notify_all()
@@ -267,7 +291,10 @@ class MCPClient:
             # stdout closing means the server is gone for good; a reader left
             # over from before a reconnect must not mark the new process dead
             if proc is self._proc and self._dead is None:
+                log.warning("MCP server %r: stdout closed, marking server exited", self.name)
                 self._dead = MCPError(f"MCP server {self.name!r} exited")
+            else:
+                log.debug("MCP server %r: reader thread exit for stale generation (ignored)", self.name)
             self._cond.notify_all()
 
 
@@ -440,24 +467,30 @@ def load_mcp_tools(path: Path = CONFIG_FILE) -> list[Tool]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
+        log.info("MCP config %s not found, running with built-in tools only", path)
         return []
     except (json.JSONDecodeError, OSError) as e:
         log.warning("ignoring %s: %s", path, e)
         return []
+    servers = data.get("mcpServers") or {}
+    log.info("MCP config %s loaded: %d server(s) configured", path, len(servers))
     tools: list[Tool] = []
-    for name, spec in (data.get("mcpServers") or {}).items():
+    for name, spec in servers.items():
         try:
             if "url" in spec:
                 from .mcp_http import HTTPMCPClient
 
+                log.info("MCP server %r: starting HTTP transport (%s)", name, spec["url"])
                 client = HTTPMCPClient(name, spec["url"], spec.get("headers"))
             else:
+                log.info("MCP server %r: starting stdio transport (%s)", name, spec.get("command"))
                 client = MCPClient(name, spec["command"], spec.get("args", []), spec.get("env"))
         except (MCPError, OSError, KeyError, TypeError) as e:
             log.warning("MCP server %r skipped: %s", name, e)
             continue
         _live_clients.append(client)
         tools.extend(client.tools)
+    log.info("MCP loading done: %d tool(s) from %d live server(s)", len(tools), len(_live_clients))
     return tools
 
 

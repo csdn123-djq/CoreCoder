@@ -124,8 +124,27 @@ def _echo_call(call_id="c1", text="hi"):
 def _agent(script, tools, **kwargs):
     return Agent(llm=ScriptedLLM(script), tools=tools, **kwargs)
 
+"""
+用例	覆盖场景
+test_handshake_registers_each_remote_tool	正常握手后 4 个远程 tool 注册成 mcp__fake__*，description 和 inputSchema 原样透传
+test_tools_list_follows_next_cursor	分页收集：第一页 cursor=page-2 → 第二页返回剩余 2 个工具
+test_invalid_tools_list_pagination_skips_server（repeat/invalid/endless 三参数）	三种恶意分页：cursor 回环重复 / cursor 是数字 / 无限翻页——全部跳过整个 server 并记 warning
+test_call_round_trip_returns_text_content	"端到端：ScriptedLLM 发起 echo → agent.messages 里出现 role: tool、content=""echo: hi
+test_parallel_calls_to_one_server_dont_cross_wires	核心并发场景：同一轮两个并行 echo（c1/c2），响应按各自 tool_call_id 正确归位——验证 _pending/_responses 按 ID 匹配机制
+用例	覆盖场景
+test_server_crash_mid_call_fails_without_killing_the_loop	"server 调用中 os._exit(1)：本次调用报 ""exited""，agent 循环不死，server 保持 dead，下一轮再调还是干净失败"
+test_a_slow_server_times_out_the_call	"慢 server（0.5s 应答）在 0.2s 超时内抛 no answer
+test_timeout_cancels_the_request_and_ignores_its_late_reply	超时后：①补发 notifications/cancelled（验证 requestId 和 reason 写进日志文件）；②0.6s 后 server 迟到的响应被丢弃；③_pending/_responses 已清空；④后续 echo 不受污染
+test_reconnect_does_not_send_an_old_timeout_to_the_new_process	代际防护：旧 reader 线程退出时必须等到新进程就位，且 cancelled 通知的 pid 不能等于新进程 pid
+test_initialize_timeout_is_never_cancelled	启动期超时不发 cancelled（server 还没准备好，发了也没意义）
+test_a_tool_level_error_surfaces_its_message	isError: true → 原文 bad input near 42 抛出，不吞不转译
+用例	覆盖场景
+test_mcp_tools_sit_behind_the_consent_gate	MCP 工具不在 READ_ONLY——没有 permission 时直接拒绝，绝不静默执行
+test_hooks_match_mcp_tool_names	pre-hook 按 mcp__fake__echo 名字匹配，hook 的 stderr 输出成为 tool 消息内容
+"""
 
 def test_handshake_registers_each_remote_tool(mcp_config):
+    print("\n[test_mcp] 场景: 正常握手 → 4 个远程工具注册为 mcp__fake__*")
     tools = load_mcp_tools(mcp_config)
     assert {t.name for t in tools} == {
         "mcp__fake__echo", "mcp__fake__crash", "mcp__fake__stall", "mcp__fake__fail"}
@@ -168,6 +187,7 @@ def test_call_round_trip_returns_text_content(mcp_config):
 
 
 def test_parallel_calls_to_one_server_dont_cross_wires(mcp_config):
+    print("[test_mcp] 场景: 并行双调用 (c1/c2) 按 tool_call_id 正确归位，响应不串线")
     agent = _agent(
         [LLMResponse(tool_calls=[_echo_call("c1", "one"), _echo_call("c2", "two")]),
          LLMResponse(content="done")],
@@ -180,6 +200,7 @@ def test_parallel_calls_to_one_server_dont_cross_wires(mcp_config):
 
 
 def test_server_crash_mid_call_fails_without_killing_the_loop(mcp_config):
+    print("[test_mcp] 场景: server 调用中崩溃 → 本次报错 'exited'，agent 循环不死，server 保持 dead")
     agent = _agent(
         [LLMResponse(tool_calls=[ToolCall(id="c1", name="mcp__fake__crash", arguments={})]),
          LLMResponse(tool_calls=[_echo_call("c2")]),
@@ -203,6 +224,7 @@ def test_a_slow_server_times_out_the_call(mcp_config):
 
 
 def test_timeout_cancels_the_request_and_ignores_its_late_reply(mcp_config, monkeypatch):
+    print("[test_mcp] 场景: 超时 → 补发 notifications/cancelled，迟到响应被丢弃，后续调用不被污染")
     tools = load_mcp_tools(mcp_config)
     stall = next(t for t in tools if t.name == "mcp__fake__stall")
     echo = next(t for t in tools if t.name == "mcp__fake__echo")
@@ -228,6 +250,7 @@ def test_timeout_cancels_the_request_and_ignores_its_late_reply(mcp_config, monk
 
 
 def test_reconnect_does_not_send_an_old_timeout_to_the_new_process(mcp_config, monkeypatch):
+    print("[test_mcp] 场景: 代际防护 — 旧 reader 退出不把 cancelled 通知发给新进程")
     old_reader_at_eof = threading.Event()
     release_old_reader = threading.Event()
     real_popen = mcp.subprocess.Popen

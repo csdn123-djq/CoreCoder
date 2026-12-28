@@ -61,6 +61,7 @@ def test_get_passes_name_and_arguments_and_returns_server_messages(resource_conf
 
 
 def test_the_agent_receives_prompt_results_as_normal_tool_results(resource_config):
+    print("\n[test_mcp_prompts] 场景: agent 端到端 — LLM 调 prompt 桥工具，结果回灌为普通 tool 消息")
     tool = _prompt_tool(resource_config("prompts"))
     agent = Agent(
         llm=ScriptedLLM(
