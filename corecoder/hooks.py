@@ -40,7 +40,8 @@ class Hooks:
         """Fire matching PreToolUse hooks. A string return blocks the call and
         is what the model gets as the tool result; None means carry on."""
         payload = {"tool_name": tool_name, "tool_input": tool_input}
-        for hook in self.pre:
+        log.debug("run_pre: %d pre hooks for tool=%s", len(self.pre), tool_name)
+        for idx, hook in enumerate(self.pre):
             out = _fire(hook, payload)
             if out is None:
                 continue
@@ -48,14 +49,18 @@ class Hooks:
                 reason = out.stderr.strip()
                 if not reason:
                     reason = "no reason given"
+                log.info("pre hook #%d vetoed tool=%s: %s", idx, tool_name, reason)
                 return "Blocked by hook: " + reason
+            log.debug("pre hook #%d allowed tool=%s (exit 0)", idx, tool_name)
         return None
 
     def run_post(self, tool_name: str, tool_input: dict, result: str):
         """PostToolUse hooks observe a finished call; they can never block."""
         payload = {"tool_name": tool_name, "tool_input": tool_input, "tool_response": result}
-        for hook in self.post:
+        log.debug("run_post: %d post hooks for tool=%s", len(self.post), tool_name)
+        for idx, hook in enumerate(self.post):
             _fire(hook, payload)
+            log.debug("post hook #%d observed tool=%s", idx, tool_name)
 
 
 def _valid_hooks(entries: object) -> list[dict]:
@@ -77,9 +82,11 @@ def _valid_hooks(entries: object) -> list[dict]:
 def load_hooks(path: Path = HOOKS_FILE) -> Hooks:
     """Read hooks.json. A missing file means no hooks; a broken one gets one
     clear warning and is otherwise ignored."""
+    log.debug("load_hooks: reading %s", path)
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
+        log.debug("load_hooks: file not found, no hooks: %s", path)
         return Hooks([], [])
     except (json.JSONDecodeError, OSError) as e:
         log.warning("ignoring %s: %s", path, e)
@@ -87,20 +94,27 @@ def load_hooks(path: Path = HOOKS_FILE) -> Hooks:
     if not isinstance(data, dict):
         log.warning("ignoring %s: expected a JSON object", path)
         return Hooks([], [])
-    return Hooks(_valid_hooks(data.get("PreToolUse")), _valid_hooks(data.get("PostToolUse")))
+    pre = _valid_hooks(data.get("PreToolUse"))
+    post = _valid_hooks(data.get("PostToolUse"))
+    log.debug("load_hooks: %d pre, %d post hooks loaded from %s", len(pre), len(post), path)
+    return Hooks(pre, post)
 
 
 def _fire(hook: dict, payload: dict):
     """Run one hook if its matcher applies (exact tool name or "*"), payload
     as JSON on stdin. None means it didn't match or failed and was skipped."""
     if not isinstance(hook, dict):
+        log.debug("_fire: hook is not a dict, skipped")
         return None
     matcher = hook.get("matcher", "")
     command = hook.get("command")
     if not isinstance(matcher, str) or not isinstance(command, str) or not command:
+        log.debug("_fire: malformed hook shape, skipped")
         return None
     if matcher != "" and matcher != "*" and matcher != payload["tool_name"]:
+        log.debug("_fire: matcher %r does not match tool=%s, skipped", matcher, payload["tool_name"])
         return None
+    log.debug("_fire: running hook cmd=%r for tool=%s", command, payload["tool_name"])
     try:
         proc = run_shell(
             command, check=False, input=json.dumps(payload),
@@ -112,4 +126,5 @@ def _fire(hook: dict, payload: dict):
     if proc.returncode != 0 and proc.returncode != 2:
         log.warning("hook exited %d, skipped: %s", proc.returncode, command)
         return None
+    log.debug("_fire: hook exit=%d for tool=%s", proc.returncode, payload["tool_name"])
     return proc

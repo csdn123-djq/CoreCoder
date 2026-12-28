@@ -10,6 +10,8 @@ from corecoder.permissions import Permission
 from corecoder.tools.agent import AgentTool
 from corecoder.tools.write import WriteFileTool
 
+log = logging.getLogger(__name__)
+
 
 def _write_call(call_id, path):
     return ToolCall(id=call_id, name="write_file",
@@ -40,11 +42,15 @@ def test_pre_hook_blocks_with_reason_and_the_tool_never_runs(tmp_path):
         permission=Permission(ask=lambda n, a: asked.append(n) or "once"),
     )
 
+    log.info("[场景1] 触发否决,检查 agent 循环是否存活")
     assert agent.chat("go") == "done"          # the loop survived the veto
+    log.info("[场景1] 检查工具文件未生成")
     assert not (tmp_path / "a.txt").exists()   # the tool never executed
     result = agent.messages[2]
+    log.info("[场景1] 校验 tool 消息回传原因: %r", result.get("content"))
     assert result["role"] == "tool" and result["tool_call_id"] == "c1"
     assert "writes are frozen today" in result["content"]  # the model gets the reason
+    log.info("[场景1] 校验权限确认未被触发, asked=%s", asked)
     assert asked == []                         # hooks gate before consent is asked
 
 
@@ -52,7 +58,9 @@ def test_pre_hook_passing_lets_the_call_through(tmp_path):
     # 场景: PreToolUse 钩子 exit 0 通过,工具调用放行并正常执行
     agent = _agent(tmp_path, Hooks(pre=[{"matcher": "", "command": "true"}], post=[]))
 
+    log.info("[场景2] 钩子 exit 0 通过,执行 agent.chat")
     assert agent.chat("go") == "done"
+    log.info("[场景2] 校验工具文件已生成")
     assert (tmp_path / "a.txt").exists()
 
 
@@ -62,8 +70,10 @@ def test_post_hook_observes_the_finished_call(tmp_path):
     marker = tmp_path / "seen.jsonl"
     agent = _agent(tmp_path, Hooks(pre=[], post=[{"matcher": "*", "command": f"cat >> {marker}"}]))
 
+    log.info("[场景3] 触发 post 钩子,执行 agent.chat")
     assert agent.chat("go") == "done"
     seen = marker.read_text()
+    log.info("[场景3] post 钩子捕获内容: %r", seen)
     assert '"tool_name": "write_file"' in seen  # the call JSON arrived on stdin
     assert '"tool_response"' in seen            # post hooks see the result too
 
@@ -75,7 +85,9 @@ def test_matcher_scopes_a_hook_to_one_tool(tmp_path):
     cmd = "echo blocked >&2; exit 2"
     agent = _agent(tmp_path, Hooks(pre=[{"matcher": "bash", "command": cmd}], post=[]))
 
+    log.info("[场景4] matcher=bash 不匹配 write_file,执行 agent.chat")
     assert agent.chat("go") == "done"
+    log.info("[场景4] 校验工具文件仍生成(钩子被跳过)")
     assert (tmp_path / "a.txt").exists()
 
 
@@ -83,6 +95,7 @@ def test_missing_hooks_file_means_no_hooks(tmp_path, caplog):
     # 场景: hooks.json 不存在,加载结果为空钩子且不产生任何警告日志
     with caplog.at_level(logging.WARNING):
         hooks = load_hooks(tmp_path / "nope.json")
+    log.info("[场景5] 缺失文件加载结果: not hooks=%s, 日志条数=%d", not hooks, len(caplog.records))
     assert not hooks
     assert caplog.records == []
 
@@ -94,6 +107,8 @@ def test_broken_hooks_file_is_ignored_with_one_warning(tmp_path, caplog):
     bad.write_text("{not json")
     with caplog.at_level(logging.WARNING):
         hooks = load_hooks(bad)
+    log.info("[场景6] 非法 JSON 加载: 日志条数=%d, 内容=%r", len(caplog.records),
+             [r.getMessage() for r in caplog.records])
     assert not hooks
     assert len(caplog.records) == 1
     assert "ignoring" in caplog.records[0].getMessage()
@@ -104,7 +119,9 @@ def test_failing_hook_is_skipped_with_a_warning(tmp_path, caplog):
     #       策略放行工具调用
     agent = _agent(tmp_path, Hooks(pre=[{"matcher": "*", "command": "exit 1"}], post=[]))
     with caplog.at_level(logging.WARNING):
+        log.info("[场景7] 钩子 exit 1,执行 agent.chat(fail-open)")
         assert agent.chat("go") == "done"
+    log.info("[场景7] 校验工具已生成且捕获警告: %r", [r.getMessage() for r in caplog.records])
     assert (tmp_path / "a.txt").exists()  # fail open
     assert any("exited 1" in r.getMessage() for r in caplog.records)
 
@@ -115,7 +132,9 @@ def test_slow_hook_times_out_and_is_skipped(tmp_path, caplog, monkeypatch):
     monkeypatch.setattr("corecoder.hooks.TIMEOUT", 0.3)
     agent = _agent(tmp_path, Hooks(pre=[{"matcher": "*", "command": "sleep 5"}], post=[]))
     with caplog.at_level(logging.WARNING):
+        log.info("[场景8] 钩子 sleep 5 vs TIMEOUT 0.3s,执行 agent.chat")
         assert agent.chat("go") == "done"
+    log.info("[场景8] 校验工具已生成且捕获超时警告: %r", [r.getMessage() for r in caplog.records])
     assert (tmp_path / "a.txt").exists()
     assert any("TimeoutExpired" in r.getMessage() for r in caplog.records)
 
@@ -138,7 +157,10 @@ def test_hooks_gate_each_call_of_a_parallel_batch(tmp_path):
         ),
     )
 
+    log.info("[场景9] 并行批量两次调用,执行 agent.chat")
     assert agent.chat("go") == "done"
+    log.info("[场景9] pre_log 内容: %r", pre_log.read_text())
+    log.info("[场景9] post_log 内容: %r", post_log.read_text())
     assert (tmp_path / "a.txt").exists() and (tmp_path / "b.txt").exists()
     assert pre_log.read_text().count('"tool_name"') == 2
     assert post_log.read_text().count('"tool_response"') == 2
@@ -159,7 +181,9 @@ def test_sub_agent_inherits_the_hooks(tmp_path):
         hooks=Hooks(pre=[{"matcher": "write_file", "command": "sh -c 'echo no >&2; exit 2'"}], post=[]),
     )
 
+    log.info("[场景10] 子 Agent 继承钩子,执行 agent.chat")
     assert agent.chat("go") == "parent done"
+    log.info("[场景10] 校验子 Agent 的 write_file 也被否决, target.exists=%s", target.exists())
     assert not target.exists()  # the veto followed the work into the sub-agent
 
 
@@ -170,7 +194,9 @@ def test_malformed_hooks_shapes_are_ignored_with_warning(tmp_path, caplog):
     bad_root = tmp_path / "list_hooks.json"
     bad_root.write_text("[]", encoding="utf-8")
     with caplog.at_level(logging.WARNING):
+        log.info("[场景11] 顶层为数组,执行 load_hooks")
         assert not load_hooks(bad_root)
+    log.info("[场景11] 顶层数组警告: %r", [r.getMessage() for r in caplog.records])
     assert any("ignoring" in r.getMessage() for r in caplog.records)
 
     bad_entries = tmp_path / "bad_entries.json"
@@ -180,5 +206,6 @@ def test_malformed_hooks_shapes_are_ignored_with_warning(tmp_path, caplog):
         encoding="utf-8",
     )
     hooks = load_hooks(bad_entries)
+    log.info("[场景11] 畸形条目过滤结果: pre=%s, post=%s", hooks.pre, hooks.post)
     assert hooks.pre == []
     assert hooks.post == [{"matcher": "*", "command": "true"}]
