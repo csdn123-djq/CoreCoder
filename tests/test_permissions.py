@@ -83,7 +83,11 @@ def test_always_allow_is_remembered_for_the_session(tmp_path):
     前置：ask 回调第一次返回 "always"，并记录被问的工具名。
     动作：模型连续两次 write_file。
     断言：只问了一次（asked == ["write_file"]），第二次直接放行，
-    两个文件都写出——验证 always 集在会话内生效。"""
+    两个文件都写出——验证 always 集在会话内生效。
+     permission=Permission(ask=lambda name, args: asked.append(name) or "always"):  def fake_ask(name, args):
+    asked.append(name)   # 记录这次询问
+    return "always"       # 放行
+    """
     asked = []
     agent = Agent(
         llm=ScriptedLLM(_two_writes_then_text(tmp_path)),

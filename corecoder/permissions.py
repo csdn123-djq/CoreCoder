@@ -139,6 +139,7 @@ class Permission:
         print(f"  [Permission._check] tool={tool_name} 被用户拒绝 → 返回拒绝文案")
         return refusal
 
+    # "内存已记"是 即时生效 的基础层，"磁盘已落"是 跨会话延续 的持久层——前者不依赖后者，但后者决定了用户要不要每次重启都重新点头
     def _save(self) -> None:
         if self._persist_path is None:
             print(f"  [Permission._save] 未配置 persist_path → 不落盘")
