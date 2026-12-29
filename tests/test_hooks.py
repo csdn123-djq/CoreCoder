@@ -26,9 +26,9 @@ def _agent(tmp_path, hooks, permission=None):
     )
 
 
-def _stderr(capsys):
-    """hooks 的 print 走 stderr,统一从这里取."""
-    return capsys.readouterr().err
+def _out(capsys):
+    """hooks 的 print 与 [Agent.chat] 一样走 stdout,统一从这里取."""
+    return capsys.readouterr().out
 
 
 def test_pre_hook_blocks_with_reason_and_the_tool_never_runs(tmp_path, capsys):
@@ -53,9 +53,9 @@ def test_pre_hook_blocks_with_reason_and_the_tool_never_runs(tmp_path, capsys):
     assert "writes are frozen today" in result["content"]  # the model gets the reason
     print("[场景1] 校验权限确认未被触发, asked=%s" % asked)
     assert asked == []                         # hooks gate before consent is asked
-    err = _stderr(capsys)
-    print("[场景1] 校验 stderr 出现 VETOED 行:", err)
-    assert "VETOED" in err
+    out = _out(capsys)
+    print("[场景1] 校验 stdout 出现 VETOED 行:", out)
+    assert "VETOED" in out
 
 
 def test_pre_hook_exit2_with_empty_stderr_falls_back_to_default_reason(tmp_path):
@@ -121,10 +121,10 @@ def test_matcher_star_catches_every_tool(tmp_path):
 def test_missing_hooks_file_means_no_hooks(tmp_path, capsys):
     # 场景: hooks.json 不存在,加载结果为空钩子,stderr 只打一条 "not found"
     hooks = load_hooks(tmp_path / "nope.json")
-    err = _stderr(capsys)
-    print("[场景5] 缺失文件加载结果: not hooks=%s, stderr=%r" % (not hooks, err))
+    out = _out(capsys)
+    print("[场景5] 缺失文件加载结果: not hooks=%s, stdout=%r" % (not hooks, out))
     assert not hooks
-    assert "file not found" in err
+    assert "file not found" in out
 
 
 def test_broken_hooks_file_is_ignored_with_one_warning(tmp_path, capsys):
@@ -133,10 +133,10 @@ def test_broken_hooks_file_is_ignored_with_one_warning(tmp_path, capsys):
     bad = tmp_path / "hooks.json"
     bad.write_text("{not json")
     hooks = load_hooks(bad)
-    err = _stderr(capsys)
-    print("[场景6] 非法 JSON 加载 stderr:", repr(err))
+    out = _out(capsys)
+    print("[场景6] 非法 JSON 加载 stdout:", repr(out))
     assert not hooks
-    assert err.count("ignoring") == 1
+    assert out.count("ignoring") == 1
 
 
 def test_failing_hook_is_skipped_with_a_warning(tmp_path, capsys):
@@ -145,10 +145,10 @@ def test_failing_hook_is_skipped_with_a_warning(tmp_path, capsys):
     agent = _agent(tmp_path, Hooks(pre=[{"matcher": "*", "command": "exit 1"}], post=[]))
     print("[场景7] 钩子 exit 1,执行 agent.chat(fail-open)")
     assert agent.chat("go") == "done"
-    err = _stderr(capsys)
-    print("[场景7] 校验工具已生成且 stderr 出现 exited 1:", repr(err))
+    out = _out(capsys)
+    print("[场景7] 校验工具已生成且 stdout 出现 exited 1:", repr(out))
     assert (tmp_path / "a.txt").exists()  # fail open
-    assert "exited 1" in err
+    assert "exited 1" in out
 
 
 def test_slow_hook_times_out_and_is_skipped(tmp_path, capsys, monkeypatch):
@@ -158,10 +158,10 @@ def test_slow_hook_times_out_and_is_skipped(tmp_path, capsys, monkeypatch):
     agent = _agent(tmp_path, Hooks(pre=[{"matcher": "*", "command": "sleep 5"}], post=[]))
     print("[场景8] 钩子 sleep 5 vs TIMEOUT 0.3s,执行 agent.chat")
     assert agent.chat("go") == "done"
-    err = _stderr(capsys)
-    print("[场景8] 校验工具已生成且 stderr 出现超时警告:", repr(err))
+    out = _out(capsys)
+    print("[场景8] 校验工具已生成且 stdout 出现超时警告:", repr(out))
     assert (tmp_path / "a.txt").exists()
-    assert "TimeoutExpired" in err
+    assert "TimeoutExpired" in out
 
 
 def test_hooks_gate_each_call_of_a_parallel_batch(tmp_path):
@@ -220,9 +220,9 @@ def test_malformed_hooks_shapes_are_ignored_with_warning(tmp_path, capsys):
     bad_root.write_text("[]", encoding="utf-8")
     print("[场景11] 顶层为数组,执行 load_hooks")
     assert not load_hooks(bad_root)
-    err = _stderr(capsys)
-    print("[场景11] 顶层数组 stderr:", repr(err))
-    assert "ignoring" in err
+    out = _out(capsys)
+    print("[场景11] 顶层数组 stdout:", repr(out))
+    assert "ignoring" in out
 
     bad_entries = tmp_path / "bad_entries.json"
     bad_entries.write_text(
@@ -247,8 +247,8 @@ def test_load_hooks_from_a_valid_file_reports_loaded_counts(tmp_path, capsys):
     )
     print("[场景12] 合法 hooks.json,执行 load_hooks")
     hooks = load_hooks(good)
-    err = _stderr(capsys)
+    out = _out(capsys)
     print("[场景12] 加载结果: pre=%s, post=%s" % (hooks.pre, hooks.post))
-    print("[场景12] stderr:", repr(err))
+    print("[场景12] stdout:", repr(out))
     assert len(hooks.pre) == 1 and len(hooks.post) == 1
-    assert "1 pre, 1 post hooks loaded" in err
+    assert "1 pre, 1 post hooks loaded" in out

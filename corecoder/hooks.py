@@ -13,7 +13,6 @@ a warning: hooks assist the loop, they never get to kill it.
 
 import json
 import subprocess
-import sys
 from pathlib import Path
 
 from .shell import run_shell
@@ -23,8 +22,8 @@ TIMEOUT = 10  # seconds; a hung hook must not hang the agent
 
 
 def _log(*parts):
-    """hooks 模块统一出口: 级别 + 消息, 直接打到 stderr, 不受 logging 配置影响."""
-    print("[hooks]", *parts, file=sys.stderr, flush=True)
+    """hooks 模块统一出口: 与 [Agent.chat] 的 print 一致, 走 stdout."""
+    print("[hooks]", *parts, flush=True)
 
 
 class Hooks:
