@@ -203,7 +203,7 @@ class Agent:
         refusal, returned as the tool result instead of executing."""
         # plan mode outranks consent, even --yes: while it's on nothing mutates
         if self.plan_mode and tc.name not in Permission.READ_ONLY:
-            print(f"  [Agent._permit] plan_mode=True, 工具={tc.name} 不在 READ_ONLY 中, 拒绝")
+            print(f"  [Agent._permit] plan_mode=True, 工具={tc.name} 不在 READ_ONLY 中{Permission.READ_ONLY}, 拒绝")
             return (
                 "Plan mode is on, so this call was refused: plan mode is "
                 "read-only. Do not retry it. Keep investigating with the "
