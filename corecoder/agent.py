@@ -142,6 +142,30 @@ class Agent:
                         on_tool(tc.name, tc.arguments)
                         #对tool进行前置处理，根据结果是否阻断： hook.py的returnCode=2时，进行阻断
                     result = self._pre_hooks(tc)
+                    """hook 与 permission 的差异区别
+- Hook = 用户自己插的一段 外部脚本 ，在工具执行前后跑，能拦住（pre）或只看看（post）， 无状态、每次独立: 适用于团队规则 / 自动化否决 / 红线要求
+- Permission = 内置的 人机交互闸门 ，决定写操作要不要停下来问用户，有 内存 + 磁盘两层记忆 ，记住用户说过的 always： 适用于"这次操作我点头才算数"的事
+                                       LLM 发起 tool_call
+                         │
+              ┌──────────▼──────────┐
+              │  PreToolUse Hook     │  ← 团队规则 / 自动化否决
+              │  (exit 2 = 拦住)     │     无状态、不问人
+              └──────────┬──────────┘
+                    放行 │
+              ┌──────────▼──────────┐
+              │  Permission          │  ← 个人授权 / 记忆
+              │  (问人 once/always)   │     有状态、记磁盘
+              └──────────┬──────────┘
+                    放行 │
+              ┌──────────▼──────────┐
+              │   执行工具           │
+              └──────────┬──────────┘
+                         │
+              ┌──────────▼──────────┐
+              │  PostToolUse Hook    │  ← 副作用 / 审计 / 通知
+              │  (输出丢弃)          │     不影响 LLM
+              └─────────────────────┘
+                    """
                     if result is None:
                         # pre_hooks 没拦截，再走 permission 审批
                         result = self._permit(tc)
