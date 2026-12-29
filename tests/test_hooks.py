@@ -54,6 +54,18 @@ def test_pre_hook_blocks_with_reason_and_the_tool_never_runs(tmp_path):
     assert asked == []                         # hooks gate before consent is asked
 
 
+def test_pre_hook_exit2_with_empty_stderr_falls_back_to_default_reason(tmp_path):
+    # 场景: PreToolUse 钩子 exit 2 但 stderr 为空,回传模型的原因兜底为
+    #       "no reason given",工具仍被否决不执行
+    agent = _agent(tmp_path, Hooks(pre=[{"matcher": "*", "command": "exit 2"}], post=[]))
+
+    log.info("[场景1b] 钩子 exit 2 且 stderr 为空,执行 agent.chat")
+    assert agent.chat("go") == "done"
+    log.info("[场景1b] 校验回传兜底原因: %r", agent.messages[2].get("content"))
+    assert not (tmp_path / "a.txt").exists()
+    assert "no reason given" in agent.messages[2]["content"]
+
+
 def test_pre_hook_passing_lets_the_call_through(tmp_path):
     # 场景: PreToolUse 钩子 exit 0 通过,工具调用放行并正常执行
     agent = _agent(tmp_path, Hooks(pre=[{"matcher": "", "command": "true"}], post=[]))
@@ -89,6 +101,18 @@ def test_matcher_scopes_a_hook_to_one_tool(tmp_path):
     assert agent.chat("go") == "done"
     log.info("[场景4] 校验工具文件仍生成(钩子被跳过)")
     assert (tmp_path / "a.txt").exists()
+
+
+def test_matcher_star_catches_every_tool(tmp_path):
+    # 场景: matcher="*" 显式通配,与 matcher="" 语义相同,匹配所有工具,
+    #       write_file 的调用被否决
+    agent = _agent(tmp_path, Hooks(pre=[{"matcher": "*", "command": "sh -c 'echo nope >&2; exit 2'"}], post=[]))
+
+    log.info("[场景4b] matcher=* 通配所有工具,执行 agent.chat")
+    assert agent.chat("go") == "done"
+    log.info("[场景4b] 校验工具被否决未生成,回传原因: %r", agent.messages[2].get("content"))
+    assert not (tmp_path / "a.txt").exists()
+    assert "nope" in agent.messages[2]["content"]
 
 
 def test_missing_hooks_file_means_no_hooks(tmp_path, caplog):
@@ -209,3 +233,21 @@ def test_malformed_hooks_shapes_are_ignored_with_warning(tmp_path, caplog):
     log.info("[场景11] 畸形条目过滤结果: pre=%s, post=%s", hooks.pre, hooks.post)
     assert hooks.pre == []
     assert hooks.post == [{"matcher": "*", "command": "true"}]
+
+
+def test_load_hooks_from_a_valid_file_reports_loaded_counts(tmp_path, caplog):
+    # 场景: 合法 hooks.json 正常加载,记一条 INFO 汇总日志,pre/post
+    #       条目数与文件一致
+    good = tmp_path / "hooks.json"
+    good.write_text(
+        '{"PreToolUse": [{"matcher": "write_file", "command": "true"}], '
+        '"PostToolUse": [{"matcher": "*", "command": "true"}]}',
+        encoding="utf-8",
+    )
+    with caplog.at_level(logging.INFO):
+        log.info("[场景12] 合法 hooks.json,执行 load_hooks")
+        hooks = load_hooks(good)
+    log.info("[场景12] 加载结果: pre=%s, post=%s", hooks.pre, hooks.post)
+    log.info("[场景12] INFO 汇总日志: %r", [r.getMessage() for r in caplog.records])
+    assert len(hooks.pre) == 1 and len(hooks.post) == 1
+    assert any("1 pre, 1 post hooks loaded" in r.getMessage() for r in caplog.records)

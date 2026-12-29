@@ -32,9 +32,7 @@ class Hooks:
         self.post = post
 
     def __bool__(self):
-        if self.pre or self.post:
-            return True
-        return False
+        return len(self.pre) > 0 or len(self.post) > 0
 
     def run_pre(self, tool_name: str, tool_input: dict):
         """Fire matching PreToolUse hooks. A string return blocks the call and
@@ -51,7 +49,8 @@ class Hooks:
                     reason = "no reason given"
                 log.info("pre hook #%d vetoed tool=%s: %s", idx, tool_name, reason)
                 return "Blocked by hook: " + reason
-            log.debug("pre hook #%d allowed tool=%s (exit 0)", idx, tool_name)
+            log.debug("pre hook #%d allowed tool=%s (exit %d)", idx, tool_name, out.returncode)
+        log.debug("run_pre: no pre hook vetoed tool=%s, call allowed", tool_name)
         return None
 
     def run_post(self, tool_name: str, tool_input: dict, result: str):
@@ -61,19 +60,24 @@ class Hooks:
         for idx, hook in enumerate(self.post):
             _fire(hook, payload)
             log.debug("post hook #%d observed tool=%s", idx, tool_name)
+        log.debug("run_post: all %d post hooks done for tool=%s", len(self.post), tool_name)
 
 
 def _valid_hooks(entries: object) -> list[dict]:
     if not isinstance(entries, list):
+        log.debug("_valid_hooks: entries is not a list, got %s", type(entries).__name__)
         return []
     valid = []
     for h in entries:
         if not isinstance(h, dict):
+            log.debug("_valid_hooks: entry is not a dict, skipped: %r", h)
             continue
         command = h.get("command")
-        if not isinstance(command, str) or not command:
+        if not isinstance(command, str) or command == "":
+            log.debug("_valid_hooks: command missing or not a non-empty string, skipped: %r", h)
             continue
         if not isinstance(h.get("matcher", ""), str):
+            log.debug("_valid_hooks: matcher is not a string, skipped: %r", h)
             continue
         valid.append(h)
     return valid
@@ -92,11 +96,11 @@ def load_hooks(path: Path = HOOKS_FILE) -> Hooks:
         log.warning("ignoring %s: %s", path, e)
         return Hooks([], [])
     if not isinstance(data, dict):
-        log.warning("ignoring %s: expected a JSON object", path)
+        log.warning("ignoring %s: expected a JSON object, got %s", path, type(data).__name__)
         return Hooks([], [])
     pre = _valid_hooks(data.get("PreToolUse"))
     post = _valid_hooks(data.get("PostToolUse"))
-    log.debug("load_hooks: %d pre, %d post hooks loaded from %s", len(pre), len(post), path)
+    log.info("load_hooks: %d pre, %d post hooks loaded from %s", len(pre), len(post), path)
     return Hooks(pre, post)
 
 
@@ -108,8 +112,8 @@ def _fire(hook: dict, payload: dict):
         return None
     matcher = hook.get("matcher", "")
     command = hook.get("command")
-    if not isinstance(matcher, str) or not isinstance(command, str) or not command:
-        log.debug("_fire: malformed hook shape, skipped")
+    if not isinstance(matcher, str) or not isinstance(command, str) or command == "":
+        log.debug("_fire: malformed hook shape, skipped: matcher=%r command=%r", matcher, command)
         return None
     if matcher != "" and matcher != "*" and matcher != payload["tool_name"]:
         log.debug("_fire: matcher %r does not match tool=%s, skipped", matcher, payload["tool_name"])
@@ -120,8 +124,11 @@ def _fire(hook: dict, payload: dict):
             command, check=False, input=json.dumps(payload),
             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=TIMEOUT,
         )
-    except (subprocess.TimeoutExpired, OSError) as e:
-        log.warning("hook skipped (%s): %s", e.__class__.__name__, command)
+    except subprocess.TimeoutExpired:
+        log.warning("hook skipped (TimeoutExpired after %ds): %s", TIMEOUT, command)
+        return None
+    except OSError as e:
+        log.warning("hook skipped (OSError: %s): %s", e, command)
         return None
     if proc.returncode != 0 and proc.returncode != 2:
         log.warning("hook exited %d, skipped: %s", proc.returncode, command)
