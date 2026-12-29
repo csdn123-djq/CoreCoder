@@ -56,11 +56,15 @@ class Hooks:
         return None
 
     def run_post(self, tool_name: str, tool_input: dict, result: str):
-        """PostToolUse hooks observe a finished call; they can never block."""
+        """
+        1. pre_hooks 是"门禁"（能拦人），post_hooks 是"广播"（喊一声但没人听）。
+        两者都跑 shell 命令，但前者的输出会影响 agent 行为，后者的输出对 agent 毫无影响
+        2. post_hook会执行shell，run_post的函数无输出 -> 对agent的循环并无影响 -> 给用户一个在工具执行后插入自定义行为的口子
+        """
         payload = {"tool_name": tool_name, "tool_input": tool_input, "tool_response": result}
         _log("run_post:", len(self.post), "post hooks for tool=" + tool_name)
         for idx, hook in enumerate(self.post):
-            _fire(hook, payload)
+            _fire(hook, payload) # 注意：对比run_pre函数的49行 -> 这里没有显示接受返回值 !
             _log(f"post hook #{idx} observed tool={tool_name}")
         _log(f"run_post: all {len(self.post)} post hooks done for tool={tool_name}")
 

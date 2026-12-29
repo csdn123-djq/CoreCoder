@@ -140,7 +140,7 @@ class Agent:
                     print(f"[Agent.chat] --- 单工具执行: {tc.name} ---")
                     if on_tool:
                         on_tool(tc.name, tc.arguments)
-                        #对tool进行前置处理，为错则直接中断
+                        #对tool进行前置处理，根据结果是否阻断： hook.py的returnCode=2时，进行阻断
                     result = self._pre_hooks(tc)
                     if result is None:
                         # pre_hooks 没拦截，再走 permission 审批
@@ -151,7 +151,7 @@ class Agent:
                         self._post_hooks(tc, result)
                         print(f"[Agent.chat] 工具执行完成, 结果长度={len(result)}")
                     else:
-                        print(f"[Agent.chat] pre_hooks/permit 拦截, 结果长度={len(result)}")
+                        print(f"[Agent.chat] pre_hooks/permit 拦截, 结果长度={len(result)},拦截详情: {result}")
                         # self.messages是字典dict模式的 List集合
                     self.messages.append({
                         "role": "tool",
