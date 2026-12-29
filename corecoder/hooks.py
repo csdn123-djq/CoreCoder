@@ -122,6 +122,7 @@ def _fire(hook: dict, payload: dict):
         _log("_fire: malformed hook shape, skipped: matcher=%r command=%r" % (matcher, command))
         return None
     if matcher != "" and matcher != "*" and matcher != payload["tool_name"]:
+        #"matcher 是预过滤器： 命中才跑命令，不命中直接跳过 。
         _log(f"_fire: matcher {matcher!r} does not match tool={payload['tool_name']}, skipped")
         return None
     _log(f"_fire: running hook cmd={command!r} for tool={payload['tool_name']}")
