@@ -32,7 +32,7 @@ def _out(capsys):
 
 
 def test_pre_hook_blocks_with_reason_and_the_tool_never_runs(tmp_path, capsys):
-    # 场景: PreToolUse 钩子 exit 2 否决工具调用,stderr 作为原因回传给模型,
+    # 场景: PreToolUse 钩子 exit 2 否决工具调用,导致被阻塞,作为原因回传给模型，但agent 循环正常存活,
     #       工具不执行、权限确认不触发、agent 循环正常存活
     blocker = tmp_path / "blocker.sh"
     blocker.write_text("#!/bin/sh\necho 'writes are frozen today' >&2\nexit 2\n")
@@ -59,8 +59,7 @@ def test_pre_hook_blocks_with_reason_and_the_tool_never_runs(tmp_path, capsys):
 
 
 def test_pre_hook_exit2_with_empty_stderr_falls_back_to_default_reason(tmp_path):
-    # 场景: PreToolUse 钩子 exit 2 但 stderr 为空,回传模型的原因兜底为
-    #       "no reason given",工具仍被否决不执行
+    # 场景: PreToolUse 钩子 exit 2 但 stderr 为空,回传模型的原因兜底为  "no reason given",工具仍被否决不执行
     agent = _agent(tmp_path, Hooks(pre=[{"matcher": "*", "command": "exit 2"}], post=[]))
 
     print("[场景1b] 钩子 exit 2 且 stderr 为空,执行 agent.chat")
@@ -84,7 +83,7 @@ def test_post_hook_observes_the_finished_call(tmp_path):
     # 场景: PostToolUse 钩子在工具执行后触发,stdin 收到调用 JSON(含
     #       tool_name 与 tool_response),只能观察不能拦截
     marker = tmp_path / "seen.jsonl"
-    agent = _agent(tmp_path, Hooks(pre=[], post=[{"matcher": "*", "command": f"cat >> {marker}"}]))
+    agent = _agent(tmp_path, Hooks(pre=[], post=[{"matcher": "*", "command": f"cat > {marker}"}]))
 
     print("[场景3] 触发 post 钩子,执行 agent.chat")
     assert agent.chat("go") == "done"

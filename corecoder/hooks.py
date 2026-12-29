@@ -52,7 +52,7 @@ class Hooks:
                 _log(f"已阻塞：pre hook #{idx} VETOED tool={tool_name}，原因是: {reason}")
                 return "已阻塞：Blocked by hook，原因是 " + reason
             _log(f"pre hook #{idx} allowed tool={tool_name} (exit {out.returncode})")
-        _log("run_pre: no pre hook vetoed tool=" + tool_name + ", call allowed")
+        _log("run_pre: no pre hook vetoed tool=" + tool_name + ",已放行 call allowed")
         return None
 
     def run_post(self, tool_name: str, tool_input: dict, result: str):
