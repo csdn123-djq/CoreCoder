@@ -49,8 +49,8 @@ class Hooks:
                 reason = out.stderr.strip()
                 if not reason:
                     reason = "no reason given"
-                _log(f"pre hook #{idx} VETOED tool={tool_name}: {reason}")
-                return "Blocked by hook: " + reason
+                _log(f"已阻塞：pre hook #{idx} VETOED tool={tool_name}，原因是: {reason}")
+                return "已阻塞：Blocked by hook，原因是 " + reason
             _log(f"pre hook #{idx} allowed tool={tool_name} (exit {out.returncode})")
         _log("run_pre: no pre hook vetoed tool=" + tool_name + ", call allowed")
         return None
