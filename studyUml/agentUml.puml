@@ -1,0 +1,167 @@
+@startuml
+' CoreCoder 核心 Agent 循环序列图（修正版）
+' 对照 corecoder/agent.py 与 corecoder/llm.py 实际代码
+' 修正点：
+'   1. 主循环画回边（tool 执行完回到下一轮 LLM 调用）
+'   2. hooks 与 permission 拆成两个独立 participant
+'   3. 预算检查是 chat() 入口前置，不是循环内部动作
+'   4. 补「无预算快速放行」路径
+'   5. 模型链在 _chat() 第一行组装，不是「获取回答之后」
+'   6. 拆出「建流 3 次重试」与「drain 3 次重试」两个阶段
+'   7. 补每轮工具执行后的压缩
+'   8. 修正 total_cost=None 的边界条件
+'   9. 「返回用户」只画在 LLM 不再返回 tool_calls 的唯一出口
+'  10. 补并行多工具执行分支
+participant user as user
+participant agent as agent
+participant context as context
+participant LLM as llm
+participant token as token
+participant hooks as hooks
+participant permission as permission
+participant tools as tools
+autonumber "[00]"
+
+== 用户提问入口 ==
+user -> agent: chat(user_input)
+activate agent
+agent -> agent: messages.append(user 消息)
+
+agent -> context: maybe_compress(messages, llm)\n（循环前压缩）
+activate context
+context --> agent: 返回压缩后的消息数
+deactivate context
+
+== max_rounds 主循环（带回边） ==
+loop for round_num in range(max_rounds=50)
+  agent -> llm: chat(messages, tools)
+  activate llm
+
+  == 预算检查（chat 入口前置动作） ==
+  alt 未配置 max_cost_usd
+    llm -> llm: 无预算限制，直接放行\n（不拿锁，不检查）
+  else 已配置预算
+    llm -> llm: with RLock 进入临界区
+    activate token
+    llm -> token: estimated_cost(model_usage)
+    token -> token: 加载 _PRICING 计费表\n逐模型遍历：\n输入金额=输入tok*输入价/1M\n输出金额=输出tok*输出价/1M\ncost=输入+输出
+    token --> llm: 返回 cost（float 或 None）
+    deactivate token
+
+    alt cost is None 且已产生过 usage
+      llm -> llm: 抛 BudgetExceededError\n（有 token 但模型无定价）
+      llm --> agent: raise BudgetExceededError
+      deactivate llm
+    else cost >= budget
+      llm -> llm: 抛 BudgetExceededError\n（已达/超过预算）
+      llm --> agent: raise BudgetExceededError
+      deactivate llm
+    else cost < budget（或刚开始无 usage）
+      llm -> llm: 放行，继续 _chat()
+    end
+  end
+
+  == 模型链组装（_chat 第一行） ==
+  llm -> llm: models = (主模型, *fallback_models)\n在任何 HTTP 调用前就组装好
+
+  == 遍历模型链 ==
+  loop 每个 model（主模型 → 兜底模型）
+  ==create_stream建立流==
+    llm -> llm: _create_stream(params)\n建立 SSE 长连接
+    note right of llm
+      _call_with_retry 内含 3 次指数退避重试
+      触发条件：限流 / 超时 / 连接拒绝 / 5xx
+      4xx 不重试直接抛
+    end note
+
+    alt 建流失败且属瞬时错误且还有下一兜底模型
+      llm -> llm: 切到下一个兜底模型\n（fallback 仅在建流阶段生效）
+    else 建流成功
+      llm -> llm: on_fallback 回调（若非主模型）
+
+      == drain 消费流 ==
+      loop 最多 3 次 drain 重试
+        llm -> llm: _drain(stream)\n聚合 SSE chunk
+        note right of llm
+          content 与 reasoning_content 分别累积
+          tool_calls 按 index 分桶，args 增量拼接
+          最后一个 chunk 才带 usage 字段
+        end note
+
+        alt drain 中途断线（瞬时错误 / 5xx）
+          llm -> llm: 退避等待 2^attempt 秒\n重建 stream 后重试
+        else drain 成功
+          llm -> token: 锁内累加 usage_by_model[model]
+          deactivate llm
+        end
+      end
+      llm -> llm: 构造 LLMResponse\n（content / tool_calls / tokens / reasoning）
+      llm --> agent: 返回 resp
+    end
+  end
+
+  == 处理 resp ==
+  alt resp.tool_calls 为空
+    agent -> agent: messages.append(resp.message)
+    agent -> agent: return resp.content
+    agent --> user: 返回最终文本结果
+    note right of agent: ★ 唯一返回用户的出口
+    deactivate agent
+  end
+
+  agent -> agent: messages.append(resp.message)\n（assistant 消息，含 tool_calls）
+
+  alt len(tool_calls) == 1（单工具）
+    agent -> hooks: run_pre(tc.name, tc.arguments)
+    activate hooks
+    hooks --> agent: pre_result\n（None=放行 / str=exit2 否决）
+    deactivate hooks
+
+    alt pre_result is not None（被 hook 否决）
+      agent -> agent: result = pre_result\n跳过 permission 与执行
+    else pre_result is None
+      agent -> permission: check(tc.name, tc.arguments)
+      activate permission
+      note right of permission
+        plan_mode 检查优先级最高
+        非只读工具直接拒绝
+      end note
+      permission --> agent: permit_result\n（None=放行 / str=拒绝）
+      deactivate permission
+
+      alt permit_result is not None（被 permission 拒绝）
+        agent -> agent: result = permit_result\n跳过执行
+      else permit_result is None
+        agent -> tools: execute(tc)\n（先 inspect 校验参数）
+        activate tools
+        tools --> agent: result（异常也包装成字符串返回）
+        deactivate tools
+        agent -> hooks: run_post(tc, tc.arguments, result)
+        note right of hooks: post hook 仅观察，stdout/stderr/exit 全部丢弃
+      end
+    end
+    agent -> agent: messages.append({role:tool, tool_call_id, content:result})
+
+  else len(tool_calls) > 1（多工具并行）
+    agent -> hooks: 主线程逐个 run_pre
+    agent -> permission: 主线程逐个 check\n（避免多 worker 终端交错）
+    agent -> tools: ThreadPoolExecutor 并行执行放行的工具
+    activate tools
+    tools --> agent: 结果按输入顺序返回
+    deactivate tools
+    agent -> hooks: 逐个 run_post
+    agent -> agent: 批量 append tool 消息
+  end
+
+  agent -> context: maybe_compress(messages, llm)\n（每轮工具执行后压缩）
+  activate context
+  context --> agent: 消息数
+  deactivate context
+
+  note right of agent: 回到 loop 开头，继续下一轮 LLM 调用
+end
+
+agent -> agent: 达到 max_rounds=50 上限
+agent --> user: "(reached maximum tool-call rounds)"
+deactivate agent
+@enduml
