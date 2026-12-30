@@ -1,17 +1,4 @@
 @startuml
-' CoreCoder 核心 Agent 循环序列图（修正版）
-' 对照 corecoder/agent.py 与 corecoder/llm.py 实际代码
-' 修正点：
-'   1. 主循环画回边（tool 执行完回到下一轮 LLM 调用）
-'   2. hooks 与 permission 拆成两个独立 participant
-'   3. 预算检查是 chat() 入口前置，不是循环内部动作
-'   4. 补「无预算快速放行」路径
-'   5. 模型链在 _chat() 第一行组装，不是「获取回答之后」
-'   6. 拆出「建流 3 次重试」与「drain 3 次重试」两个阶段
-'   7. 补每轮工具执行后的压缩
-'   8. 修正 total_cost=None 的边界条件
-'   9. 「返回用户」只画在 LLM 不再返回 tool_calls 的唯一出口
-'  10. 补并行多工具执行分支
 participant user as user
 participant agent as agent
 participant context as context
