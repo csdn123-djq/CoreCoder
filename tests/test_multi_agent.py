@@ -198,7 +198,7 @@ def test_multi_agent_dependencies_share_results_in_dependency_order(monkeypatch)
             assert "implementer report" in text
         events.append(("end", role))
         return f"{role} report"
-
+  # --doing: 再次的debug理解跑一遍
     monkeypatch.setattr(Agent, "chat", fake_chat)
     print(f"  [Test.dependencies_share] 触发 tool.execute(tasks=[reviewer, implementer, researcher] 依赖链)")
     result = tool.execute(

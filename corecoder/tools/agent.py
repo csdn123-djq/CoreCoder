@@ -114,6 +114,7 @@ class AgentTool(Tool):
                 raise ValueError(f"duplicate worker name {name!r}")
             by_name[name] = item
         for item in work:
+            #dependencies 不一定合法：故会有下面的校验
             dependencies = item.get("depends_on", [])
             # 验证 dependencies 列表：每个元素必须是非空字符串
             valid_deps = []
@@ -126,34 +127,40 @@ class AgentTool(Tool):
                     valid_deps.append(dependency.strip())
             else:
                 raise ValueError(f"worker {item['name']!r} has an invalid depends_on list")
+            # 将已经校验ok的dependency_on重新赋值，确保是合法的
             item["depends_on"] = valid_deps
             for dependency in item["depends_on"]:
                 if dependency == item["name"]:
                     raise ValueError(f"worker {item['name']!r} depends on itself")
                 if dependency not in by_name:
+                # 名字 str在字典能通过？
                     raise ValueError(f"worker {item['name']!r} depends on unknown worker {dependency!r}")
 
         pending = work[:]
         completed = set()
-        waves = []
+        waves = []  # 输出：分好的波次
         while pending:
-            # 找出所有依赖已完成的 worker
+            # 找出所有依赖已完成 /  上游无依赖的的 worker
             ready = []
             for item in pending:
                 all_deps_done = True
+                # `depends_on = []` → 循环执行 0 次，于是直接进入：第152行
                 for name in item["depends_on"]:
                     if name not in completed:
                         all_deps_done = False
                         break
                 if all_deps_done:
                     ready.append(item)
+                # 检测循环依赖
             if not ready:
+                # 如果某一轮`ready` 为空，意味着worker 至少出现互相依赖——你依赖我、我依赖你，谁都等不到对方先完成，形成闭环。
+                #如果无环，ready 必非空；现在 ready 空了，所以一定有环
                 raise ValueError("worker dependency cycle detected")
             waves.append(ready)
-            # 记录这一批完成的 worker 名字
+
             for item in ready:
                 completed.add(item["name"])
-            # 从 pending 中移除这一批
+
             ready_names = set()
             for item in ready:
                 ready_names.add(item["name"])
@@ -202,7 +209,7 @@ class AgentTool(Tool):
             print(f"  [Agent._run_one] 恢复线程原 cwd={previous!r}")
 
     def execute(self, task: str | None = None, tasks: list[dict] | None = None, mode: str = "coder") -> str:
-        print(f"  [Agent.execute] 入参: task={task!r:.60}  tasks={tasks!r:.60}  mode={mode}")
+        print(f"  [Agent.execute] 入参: task={task!r:.60}  tasks={tasks!r:.600}\n mode={mode}")
         if self._parent_agent is None:
             print(f"  [Agent.execute] _parent_agent is None, 返回错误")
             return "Error: agent tool not initialized (no parent agent)"
