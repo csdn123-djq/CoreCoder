@@ -313,11 +313,39 @@ class Agent:
                 if results[i] is None:
                     futures[i] = pool.submit(run, i, tc, session_cwd)
 
-            for i, future in futures.items():
-                i, results[i], worker_cwd = future.result()
-                if worker_cwd is not None:
-                    session_cwd = worker_cwd
-                    set_tracked_cwd(worker_cwd)
+            # ── 去糖前: for i, future in futures.items():
+            # ── 去糖后: 显式遍历字典项，手动取 key 和 value
+            for item in futures.items():
+                submitted_index = item[0]  # key: 提交时的索引（0,1,2...）
+                future = item[1]  # value: 对应的 future 对象
+
+                # ── 去糖前: i, results[i], worker_cwd = future.result()
+                # ── 去糖后: 显式接住 worker 返回的三元组，不隐式解包
+                result_tuple = future.result()  # worker 的返回值，是一个三元组
+                returned_index = result_tuple[0]  # 第 1 项: worker 启动时传入的 i
+                tool_output = result_tuple[1]  # 第 2 项: 工具的实际执行结果
+                worker_cwd = result_tuple[2]  # 第 3 项: bash 执行后的新 cwd（可能为 None）
+
+                # 显式赋值，不依赖解包
+                results[submitted_index] = tool_output
+
+                # 防御性校验: worker 汇报的索引必须等于提交时的索引
+                # （原代码靠解包覆盖隐式校验，这里显式检查）
+                if returned_index != submitted_index:
+                    raise RuntimeError(
+                        f"worker 返回索引不一致: 提交时={submitted_index}, 返回={returned_index}"
+                    )
+
+                # ── 去糖前: if worker_cwd is not None:
+                # ── 去糖后: 显式分支分离
+                if worker_cwd is None:
+                    # 分支 A: bash 没改目录（或根本不是 bash 工具），不更新 session_cwd
+                    # 必须跳过 set_tracked_cwd，否则会把别的 worker 的 cd 效果覆盖掉
+                    continue
+
+                # 分支 B: bash 确实改了目录，把新 cwd 回流到主线程
+                session_cwd = worker_cwd
+                set_tracked_cwd(worker_cwd)
 
         for i in futures:
             self._post_hooks(tool_calls[i], results[i])

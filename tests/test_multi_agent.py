@@ -469,3 +469,238 @@ def test_real_chinese_parent_child_agent_flow():
     final_msg = parent.messages[-1]
     assert final_msg["role"] == "assistant"
     assert final_msg.get("content"), "最终回复不应为空"
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# _exec_tools_parallel 单元测试套件
+#
+# 目标方法: corecoder/agent.py L267 `Agent._exec_tools_parallel`
+# 被测职责:
+#   ① 主线程逐个跑 hooks + permission 闸门（被拦截的不进线程池）
+#   ② ThreadPoolExecutor 并行执行放行的工具
+#   ③ bash 工具注入/回流 session_cwd
+#   ④ 按输入顺序收集 results（OpenAI 协议要求）
+#   ⑤ post hooks 只对实际执行了的工具触发
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+from corecoder.tools.base import Tool
+
+
+class _MockTool(Tool):
+    """可配置行为的 mock 工具，用于驱动并行执行的各分支。
+
+    参数:
+        name:     工具名（用于 _tool_by_name 查找）
+        result:   execute() 返回值（默认 "ok"）
+        delay:    execute() 阻塞秒数（模拟 IO/网络延迟）
+        exc:      execute() 抛出的异常（None 表示不抛）
+    """
+
+    def __init__(self, name="mock", result="ok", delay=0.0, exc=None):
+        self.name = name
+        self.description = f"mock tool {name}"
+        self.parameters = {"type": "object", "properties": {}}
+        self._result = result
+        self._delay = delay
+        self._exc = exc
+        self.call_count = 0  # 统计实际执行次数
+
+    def execute(self, **kwargs) -> str:
+        self.call_count += 1
+        if self._delay > 0:
+            time.sleep(self._delay)
+        if self._exc is not None:
+            raise self._exc
+        return self._result
+
+
+class _TC:
+    """模拟 LLM 返回的单个 tool_call，形状与 ToolCall dataclass 一致。"""
+
+    def __init__(self, i, name="mock", arguments=None):
+        self.id = str(i)
+        self.name = name
+        self.arguments = arguments or {}
+
+
+def _make_agent(tools):
+    """构造一个脱离真实 LLM 的 Agent 实例，仅用于调用 _exec_tools_parallel。"""
+    return Agent(llm=LLM.__new__(LLM), tools=tools)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 场景 1：正常并行执行成功
+# ─────────────────────────────────────────────────────────────────────────────
+def test_exec_tools_parallel_happy_path():
+    """测试目的: 验证 N 个放行的工具被并行执行，结果按输入顺序返回。
+    前置条件: 构造 3 个 mock 工具，无闸门拦截，无异常。
+    执行步骤: 调用 _exec_tools_parallel 传入 3 个 _TC。
+    预期断言:
+      - 返回列表长度 == 3
+      - results[i] 与输入顺序一一对应（验证顺序语义）
+      - 每个工具的 call_count == 1（确实执行了）
+      - 总耗时 < 串行预期（验证并行真实生效）
+    """
+    tool_a = _MockTool(name="a", result="from_a", delay=0.05)
+    tool_b = _MockTool(name="b", result="from_b", delay=0.05)
+    tool_c = _MockTool(name="c", result="from_c", delay=0.05)
+    agent = _make_agent([tool_a, tool_b, tool_c])
+
+    calls = [_TC(1, "a"), _TC(2, "b"), _TC(3, "c")]
+
+    start = time.time()
+    results = agent._exec_tools_parallel(calls)
+    elapsed = time.time() - start
+    #测试时：0.05701708793640137。确实并行是0.05秒
+    print(f"elapsed: {elapsed}")
+    # 顺序对应：results[0] 必须是 a 的结果
+    assert results == ["from_a", "from_b", "from_c"]
+    #  self.call_count = 0  # 统计实际执行次数
+    assert tool_a.call_count == 1
+    assert tool_b.call_count == 1
+    assert tool_c.call_count == 1
+    # 3 个工具各 0.05s，串行需 0.15s，并行应远小于此
+    assert elapsed < 0.15, f"并行总耗时 {elapsed:.3f}s 过长，疑似串行执行"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 场景 2：部分任务执行失败（工具内部抛异常）
+# ─────────────────────────────────────────────────────────────────────────────
+def test_exec_tools_parallel_partial_failure():
+    """测试目的: 验证一个工具抛异常不影响其他工具，异常被包装成错误字符串返回。
+    前置条件: 构造 1 个正常工具 + 1 个抛 RuntimeError 的工具。
+    执行步骤: 调用 _exec_tools_parallel。
+    预期断言:
+      - 返回列表长度 == 2（失败的也占位置）
+      - 正常工具的结果正确
+      - 异常工具的结果是 "Error executing ..." 前缀（_exec_tool 的异常包装）
+      - 失败工具 call_count == 1（确实被调用了，不是没进线程池）
+    """
+    good = _MockTool(name="good", result="succeeded")
+    bad = _MockTool(name="bad", exc=RuntimeError("boom"))
+    agent = _make_agent([good, bad])
+
+    calls = [_TC(1, "good"), _TC(2, "bad")]
+    results = agent._exec_tools_parallel(calls)
+
+    assert len(results) == 2
+    assert results[0] == "succeeded"
+    assert results[1].startswith("Error executing bad")
+    assert "boom" in results[1]
+    assert good.call_count == 1
+    assert bad.call_count == 1
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 场景 3：空任务列表输入
+# ─────────────────────────────────────────────────────────────────────────────
+def test_exec_tools_parallel_empty_input():
+    """测试目的: 验证空 tool_calls 列表不报错，返回空结果列表。
+    前置条件: 构造任意 agent，传入空列表。
+    执行步骤: 调用 _exec_tools_parallel([])。
+    预期断言:
+      - 返回空列表
+      - 不抛任何异常（线程池正常退出，无任务要提交）
+    """
+    agent = _make_agent([_MockTool()])
+    results = agent._exec_tools_parallel([])
+    assert results == []
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 场景 4：超时异常场景（bash 工具 timeout 触发 TimeoutExpired）
+# ─────────────────────────────────────────────────────────────────────────────
+def test_exec_tools_parallel_timeout_handling(tmp_path):
+    """测试目的: 验证 bash 工具超时（subprocess.TimeoutExpired）被正确捕获并返回错误文本。
+    前置条件: 使用真实 bash 工具，命令为 sleep 远超 timeout。
+    执行步骤: 构造 bash tool_call，command="sleep 5", timeout=1。
+    预期断言:
+      - 返回结果包含 "timed out" 字样（bash.py L114-115 的分支）
+      - 整个调用在 ~1s 内返回（不会真等 5s）
+    """
+    from corecoder.tools.bash import BashTool
+
+    bash = BashTool()
+    agent = _make_agent([bash])
+
+    calls = [_TC(1, "bash", {"command": "sleep 5", "timeout": 1})]
+
+    start = time.time()
+    results = agent._exec_tools_parallel(calls)
+    elapsed = time.time() - start
+
+    assert len(results) == 1
+    assert "timed out" in results[0]
+    # 超时 1s 就该返回，不应真等 5s
+    assert elapsed < 3, f"超时未生效，实际等待了 {elapsed:.1f}s"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 场景 5：任务依赖关系场景（闸门拦截 + 未拦截混合）
+# ─────────────────────────────────────────────────────────────────────────────
+def test_exec_tools_parallel_gate_intercepts_some_calls():
+    """测试目的: 验证 permission 闸门对部分调用的否决生效，被否决的不进线程池、不跑 post hooks。
+    前置条件:
+      - 构造 2 个工具: allow_me / deny_me
+      - permission 的 ask 回调对 allow_me 返回 "once"（放行），对 deny_me 返回 "deny"（否决）
+    执行步骤: 调用 _exec_tools_parallel 传入 2 个 _TC。
+    预期断言:
+      - results[0] == allow_me 的正常结果（放行）
+      - results[1] 以 "Permission denied" 开头且含 deny_me（被否决，且没有执行）
+      - deny_me.call_count == 0（根本没进线程池）
+      - allow_me.call_count == 1（正常执行）
+    """
+    from corecoder.permissions import Permission
+
+    allow_tool = _MockTool(name="allow_me", result="allowed_ok")
+    deny_tool = _MockTool(name="deny_me", result="should_not_run")
+    agent = _make_agent([allow_tool, deny_tool])
+    # Permission 的 ask 回调语义: 返回 "once"/"always" 才放行，其它一律拒绝
+    # （permissions.py L122-140: verdict=="once" → None 放行；其它 → 拒绝文案）
+    agent.permission = Permission(
+        ask=lambda name, args: "once" if name == "allow_me" else "deny"
+    )
+
+    calls = [_TC(1, "allow_me"), _TC(2, "deny_me")]
+    results = agent._exec_tools_parallel(calls)
+
+    assert results[0] == "allowed_ok"
+    assert results[1].startswith("Permission denied")
+    assert "deny_me" in results[1]
+    assert allow_tool.call_count == 1
+    assert deny_tool.call_count == 0  # 被闸门短路，根本没执行
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 场景 6：高并发负载场景（10 个工具并行执行，验证线程池不串线）
+# ─────────────────────────────────────────────────────────────────────────────
+def test_exec_tools_parallel_high_concurrency_10_calls():
+    """测试目的: 验证 10 个工具同时进线程池，结果顺序不被打乱、不互相串线。
+    前置条件: 构造 10 个 mock 工具，每个 delay=0.05s。
+    执行步骤: 一次性传入 10 个 _TC。
+    预期断言:
+      - 返回列表长度 == 10
+      - results[i] 严格等于第 i 个工具的预期结果（按提交顺序）
+      - 总耗时 < 10 * 0.05 = 0.5s（验证并行真实生效）
+      - 每个工具 call_count == 1（无重复、无遗漏）
+    """
+    tools = [
+        _MockTool(name=f"worker_{i}", result=f"result_{i}", delay=0.05)
+        for i in range(10)
+    ]
+    agent = _make_agent(tools)
+
+    calls = [_TC(i, f"worker_{i}") for i in range(10)]
+
+    start = time.time()
+    results = agent._exec_tools_parallel(calls)
+    elapsed = time.time() - start
+
+    assert len(results) == 10
+    # 关键: results[i] 必须等于第 i 个工具的结果，不能因为并行乱序
+    assert results == [f"result_{i}" for i in range(10)]
+    for t in tools:
+        assert t.call_count == 1
+    # 10 个工具各 0.05s，串行需 0.5s+，并行应远小于此
+    assert elapsed < 0.5, f"高并发 {elapsed:.3f}s 过长，疑似未真正并行"
