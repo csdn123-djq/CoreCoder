@@ -19,6 +19,7 @@ from .base import Tool
 # Track cwd across commands (Claude Code does this too). Thread-local, so that
 # when the agent executes tools in parallel two bash calls never race on one
 # shared global: each worker thread carries its own cwd. See article 05.
+#`threading.local()` ——它给每个线程一份独立的副本，线程之间互不可见
 _local = threading.local()
 
 
