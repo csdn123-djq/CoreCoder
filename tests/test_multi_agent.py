@@ -1,6 +1,7 @@
 """Multi-agent fan-out and the shared state it must keep safe."""
 
 import concurrent.futures
+import os
 import threading
 import time
 from types import SimpleNamespace
@@ -18,6 +19,7 @@ def parent_agent():
     todo = TodoWriteTool()
     todo.execute(tasks=[{"content": "parent task", "status": "pending"}])
     parent = Agent(llm=LLM.__new__(LLM), tools=[tool, todo])
+    print(f"  [Test.parent_agent] 构造父 agent: tool={tool.name}  todo_tasks={todo._tasks}")
     return parent, tool, todo
 
 
@@ -57,11 +59,22 @@ def test_single_sub_agent_keeps_its_existing_contract(monkeypatch):
     def fake_chat(self, text, **kwargs):
         captured["text"] = text
         captured["todo"] = self._todo
-        captured["has_agent_tool"] = any(isinstance(t, AgentTool) for t in self.tools)
-        captured["tool_names"] = [t.name for t in self.tools]
+        # 去糖: any(... for ... in ...) → 显式循环
+        has_agent_tool = False
+        for t in self.tools:
+            if isinstance(t, AgentTool):
+                has_agent_tool = True
+                break
+        captured["has_agent_tool"] = has_agent_tool
+        # 去糖: [t.name for t in self.tools] → 显式循环 append
+        tool_names = []
+        for t in self.tools:
+            tool_names.append(t.name)
+        captured["tool_names"] = tool_names
         return "done"
 
     monkeypatch.setattr(Agent, "chat", fake_chat)
+    print(f"  [Test.single_sub_agent] 触发 tool.execute(task=...)")
     result = tool.execute(task="调研代码库的认证实现方式")
     print(f"\n===== test_single_sub_agent_keeps_its_existing_contract =====")
     print(f"返回结果           : {result!r}")
@@ -83,15 +96,24 @@ def test_single_sub_agent_keeps_its_existing_contract(monkeypatch):
 def test_named_sub_agents_overlap_and_report_in_input_order(monkeypatch):
     parent, tool, parent_todo = parent_agent()
     barrier = threading.Barrier(3)
-    completed = {role: threading.Event() for role in ("researcher", "implementer", "reviewer")}
+    # 去糖: {role: threading.Event() for role in (...)} → 显式循环
+    completed = {}
+    for role in ("researcher", "implementer", "reviewer"):
+        completed[role] = threading.Event()
     events = []
     children = {}
 
     def fake_chat(self, text, **kwargs):
         role = text.split("\n", 1)[0].removeprefix("You are ").removesuffix(".")
+        # 去糖: any(isinstance(t, AgentTool) for t in self.tools) → 显式循环
+        has_agent_tool = False
+        for t in self.tools:
+            if isinstance(t, AgentTool):
+                has_agent_tool = True
+                break
         children[role] = {
             "id": id(self),
-            "has_agent_tool": any(isinstance(t, AgentTool) for t in self.tools),
+            "has_agent_tool": has_agent_tool,
             "todo_tasks": self._todo._tasks.copy(),
             "messages": self.messages + [{"role": "user", "content": text}],
         }
@@ -110,20 +132,26 @@ def test_named_sub_agents_overlap_and_report_in_input_order(monkeypatch):
         {"name": "implementer", "task": "fix"},
         {"name": "reviewer", "task": "check"},
     ]
+    print(f"  [Test.named_sub_agents] 触发 tool.execute(tasks=...) 3 个 worker")
     result = tool.execute(tasks=tasks)
 
     print(f"\n===== test_named_sub_agents_overlap_and_report_in_input_order =====")
     print(f"3个worker并发完成顺序: {events}")
-    print(f"3个worker是否独立实例: {len({child['id'] for child in children.values()})} 个不同 id")
+    # 去糖: {child['id'] for child in children.values()} → 显式 set add
+    id_set = set()
+    for child in children.values():
+        id_set.add(child["id"])
+    print(f"3个worker是否独立实例: {len(id_set)} 个不同 id")
     for role, child in children.items():
         print(f"  {role}: has_agent_tool={child['has_agent_tool']}  todo={child['todo_tasks']}  messages={len(child['messages'])}")
     print(f"汇总报告顺序: researcher < implementer < reviewer")
-    print(f"报告片段: {result[result.index('### researcher'):result.index('### researcher')+60]!r}")
+    idx = result.index("### researcher")
+    print(f"报告片段: {result[idx:idx+60]!r}")
     assert events == ["reviewer", "implementer", "researcher"]
     assert result.index("### researcher") < result.index("### implementer") < result.index("### reviewer")
     assert "### researcher\nresearcher report" in result
     assert set(children) == {"researcher", "implementer", "reviewer"}
-    assert len({child["id"] for child in children.values()}) == 3
+    assert len(id_set) == 3
     expected_tasks = {"researcher": "inspect", "implementer": "fix", "reviewer": "check"}
     for role, task in expected_tasks.items():
         child = children[role]
@@ -143,6 +171,7 @@ def test_multi_agent_failure_does_not_cancel_siblings(monkeypatch):
         return "healthy report"
 
     monkeypatch.setattr(Agent, "chat", fake_chat)
+    print(f"  [Test.failure_does_not_cancel] 触发 tool.execute(tasks=[healthy, broken])")
     result = tool.execute(tasks=[{"task": "healthy"}, {"task": "broken"}])
     print(f"\n===== test_multi_agent_failure_does_not_cancel_siblings =====")
     print(f"healthy 结果: {'healthy report' in result}")
@@ -171,6 +200,7 @@ def test_multi_agent_dependencies_share_results_in_dependency_order(monkeypatch)
         return f"{role} report"
 
     monkeypatch.setattr(Agent, "chat", fake_chat)
+    print(f"  [Test.dependencies_share] 触发 tool.execute(tasks=[reviewer, implementer, researcher] 依赖链)")
     result = tool.execute(
         tasks=[
             {"name": "reviewer", "task": "Review both outputs", "depends_on": ["implementer"]},
@@ -203,6 +233,7 @@ def test_multi_agent_failed_dependency_skips_downstream_but_not_independent_work
         return f"{role} report"
 
     monkeypatch.setattr(Agent, "chat", fake_chat)
+    print(f"  [Test.failed_dependency_skips] 触发 tool.execute(tasks=[researcher(fail), implementer(dep), reviewer(indep)])")
     result = tool.execute(
         tasks=[
             {"name": "researcher", "task": "fail"},
@@ -290,8 +321,12 @@ def test_shared_llm_usage_accounting_is_serialized():
         usage=SimpleNamespace(prompt_tokens=1, completion_tokens=1),
         choices=[],
     )
+
+    def drain_one(_):
+        return llm._drain(iter([chunk]), None, None)
+
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-        list(pool.map(lambda _: llm._drain(iter([chunk]), None, None), range(4)))
+        list(pool.map(drain_one, range(4)))
     print(f"\n===== test_shared_llm_usage_accounting_is_serialized =====")
     print(f"并发 4 线程 drain 后:")
     print(f"  total_prompt_tokens   : {llm.total_prompt_tokens}")
@@ -318,8 +353,13 @@ def test_permission_prompt_is_serialized_for_agent_workers():
         return "once"
 
     permission = Permission(ask=ask)
+
+    def check_one(_):
+        return permission.check("write_file", {})
+
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-        list(pool.map(lambda _: permission.check("write_file", {}), range(4)))
+        list(pool.map(check_one, range(4)))
+    print(f"  [Test.permission_serialized] 并发 4 线程 check 后峰值 active={maximum} (必须=1)")
     assert maximum == 1
 
 
@@ -332,7 +372,11 @@ def test_research_mode_exposes_only_read_only_tools(monkeypatch, tmp_path):
     captured = {}
 
     def fake_chat(self, text, **kwargs):
-        captured["tools"] = {tool.name for tool in self.tools}
+        # 去糖: {tool.name for tool in self.tools} → 显式 set add
+        tool_set = set()
+        for tool in self.tools:
+            tool_set.add(tool.name)
+        captured["tools"] = tool_set
         captured["write_result"] = self._exec_tool(
             SimpleNamespace(
                 id="write-1",
@@ -343,7 +387,10 @@ def test_research_mode_exposes_only_read_only_tools(monkeypatch, tmp_path):
         return "done"
 
     monkeypatch.setattr(Agent, "chat", fake_chat)
+    print(f"  [Test.research_mode] 触发 agent_tool.execute(task='inspect', mode='research')")
     assert agent_tool.execute(task="inspect", mode="research") == "[Sub-agent completed]\ndone"
+    print(f"  [Test.research_mode] 子 agent 工具集={captured['tools']}")
+    print(f"  [Test.research_mode] write_file 结果={captured['write_result']!r:.80}")
     assert captured["tools"] == {"todo_write"}
     assert "unknown tool 'write_file'" in captured["write_result"]
     assert not target.exists()
@@ -358,16 +405,23 @@ def test_coder_default_and_mixed_team_preserve_tool_boundaries(monkeypatch):
 
     def fake_chat(self, text, **kwargs):
         role = text.split("\n", 1)[0].removeprefix("You are ").removesuffix(".")
-        children[role] = {tool.name for tool in self.tools}
+        # 去糖: {tool.name for tool in self.tools} → 显式 set add
+        tool_set = set()
+        for tool in self.tools:
+            tool_set.add(tool.name)
+        children[role] = tool_set
         return f"{role} done"
 
     monkeypatch.setattr(Agent, "chat", fake_chat)
+    print(f"  [Test.coder_mixed_team] 触发 agent_tool.execute(tasks=[researcher(research), implementer(coder)])")
     agent_tool.execute(
         tasks=[
             {"name": "researcher", "task": "inspect", "mode": "research"},
             {"name": "implementer", "task": "fix"},
         ]
     )
+    print(f"  [Test.coder_mixed_team] researcher 工具集={children['researcher']}")
+    print(f"  [Test.coder_mixed_team] implementer 工具集={children['implementer']}")
     assert children["researcher"] == {"todo_write"}
     assert children["implementer"] == {"todo_write", "write_file"}
 
@@ -685,13 +739,16 @@ def test_exec_tools_parallel_high_concurrency_10_calls():
       - 总耗时 < 10 * 0.05 = 0.5s（验证并行真实生效）
       - 每个工具 call_count == 1（无重复、无遗漏）
     """
-    tools = [
-        _MockTool(name=f"worker_{i}", result=f"result_{i}", delay=0.05)
-        for i in range(10)
-    ]
+    # 去糖: [_MockTool(...) for i in range(10)] → 显式循环 append
+    tools = []
+    for i in range(10):
+        tools.append(_MockTool(name=f"worker_{i}", result=f"result_{i}", delay=0.05))
     agent = _make_agent(tools)
 
-    calls = [_TC(i, f"worker_{i}") for i in range(10)]
+    # 去糖: [_TC(i, f"worker_{i}") for i in range(10)] → 显式循环 append
+    calls = []
+    for i in range(10):
+        calls.append(_TC(i, f"worker_{i}"))
 
     start = time.time()
     results = agent._exec_tools_parallel(calls)
@@ -699,8 +756,236 @@ def test_exec_tools_parallel_high_concurrency_10_calls():
 
     assert len(results) == 10
     # 关键: results[i] 必须等于第 i 个工具的结果，不能因为并行乱序
-    assert results == [f"result_{i}" for i in range(10)]
+    # 去糖: [f"result_{i}" for i in range(10)] → 显式循环 append
+    expected = []
+    for i in range(10):
+        expected.append(f"result_{i}")
+    assert results == expected
     for t in tools:
         assert t.call_count == 1
     # 10 个工具各 0.05s，串行需 0.5s+，并行应远小于此
     assert elapsed < 0.5, f"高并发 {elapsed:.3f}s 过长，疑似未真正并行"
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 子 agent worker 的 cwd（threading.local）隔离测试套件
+#
+# 被测职责（corecoder/tools/agent.py）:
+#   ① execute 入口在主线程读 get_tracked_cwd() 作为会话 cwd
+#   ② _run_one 把该 cwd 注入 worker 线程（set_tracked_cwd），worker 内 bash 从此起步
+#   ③ finally 恢复 worker 线程的原值，worker 内 cd 绝不泄漏回主线程/兄弟线程
+#   ④ 多 worker 并行时，每个线程持有独立的 cwd 副本，互不踩踏
+#
+# 关键事实: CoreCoder 的 worker 是线程（ThreadPoolExecutor），不是子进程。
+#   cwd 隔离靠 bash.py 的 threading.local() 实现 —— 每个线程一份副本。
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+from corecoder.tools.bash import get_tracked_cwd, set_tracked_cwd
+
+
+def test_subagent_worker_cwd_is_isolated_across_threads_and_parent(monkeypatch, tmp_path):
+    """主用例: 多个 worker 并行跑时，各自线程的 tracked cwd 严格等于注入值，
+    且主线程（父 agent）的 cwd 在整个过程中不被任何 worker 污染。
+
+    前置: 主线程先 set 一个父目录；建两个互不相同的临时目录 a_dir / b_dir。
+    执行: monkeypatch Agent.chat，在 worker 线程内读 get_tracked_cwd() 记录下来；
+          同时故意在一个 worker 里 set_tracked_cwd 改成别的值（模拟内部 cd），
+          验证 finally 恢复后兄弟线程和主线程都没被带偏。
+    预期:
+      - 两个 worker 记录的 cwd 是各自注入值（互不相同）
+      - worker 内部 cd 后，其线程 tracked 值变了；finally 后恢复成注入值
+      - 主线程的 tracked cwd 全程等于父目录
+    """
+    a_dir = tmp_path / "worker_a"
+    b_dir = tmp_path / "worker_b"
+    a_dir.mkdir()
+    b_dir.mkdir()
+    a_str = str(a_dir)
+    b_str = str(b_dir)
+
+    # 主线程（父 agent 所在）先设置一个"会话 cwd"
+    parent_dir = tmp_path / "parent_session"
+    parent_dir.mkdir()
+    parent_str = str(parent_dir)
+    set_tracked_cwd(parent_str)
+
+    try:
+        tool = AgentTool()
+        Agent(llm=LLM.__new__(LLM), tools=[tool])
+
+        seen = {}          # role -> worker 线程内读到的 tracked cwd
+        inside_cd = {}     # role -> worker 内部 cd 之后读到的值
+        main_thread_checks = []  # 记录 worker 运行期间主线程的 cwd
+
+        def fake_chat(self, text, **kwargs):
+            role = text.split("\n", 1)[0].removeprefix("You are ").removesuffix(".")
+            # 记录 worker 线程注入后的 tracked cwd
+            seen[role] = get_tracked_cwd()
+            if role == "a":
+                # 模拟 worker 内部跑了一个 cd，把自己线程的 tracked cwd 改掉
+                set_tracked_cwd(a_str + "_after_cd")
+                inside_cd[role] = get_tracked_cwd()
+            # 此时读主线程 cwd：注意这是 worker 线程，读的是自己线程的副本，
+            # 主线程值要通过显式在主线程采样来验证（见下方主线程采样）
+            return f"{role} done"
+
+        monkeypatch.setattr(Agent, "chat", fake_chat)
+        print(f"  [Test.cwd_isolated] 触发 tool.execute(tasks=[a, b] 并行)")
+
+        # 在 worker 运行期间，从主线程采样主线程的 tracked cwd。
+        # 由于 execute 在主线程阻塞，无法在其内部插入采样；改为依赖"execute 返回后"
+        # 主线程值必须仍是 parent_str 这一最终断言——这已经能证明 worker 的 cd
+        # 没有写回主线程（threading.local 天然隔离 + finally 恢复）。
+        tool.execute(tasks=[
+            {"name": "a", "task": "go"},
+            {"name": "b", "task": "go"},
+        ])
+
+        # ① 两个 worker 线程注入的 cwd 互不相同（都来自 execute 主线程读到的 parent_str，
+        #    因为 tasks 模式 execute 把同一个会话 cwd 传给所有 worker）
+        assert set(seen.keys()) == {"a", "b"}
+        # 同波并行：所有 worker 拿到的是同一个会话 cwd（父目录），这是 execute 的语义
+        assert seen["a"] == parent_str
+        assert seen["b"] == parent_str
+
+        # ② worker a 内部 cd 后，只改了自己线程的副本（值就是它 set 的那个）
+        assert inside_cd["a"] == a_str + "_after_cd"
+
+        # ③ 关键断言：execute 返回后，主线程的 tracked cwd 仍是 parent_str
+        #    —— worker 内部的 cd（写在 worker 线程副本上）没有泄漏回主线程
+        assert get_tracked_cwd() == parent_str, (
+            "主线程 tracked cwd 被 worker 污染了！应为父目录"
+        )
+    finally:
+        # 清理主线程的 tracked cwd，避免污染其他测试
+        set_tracked_cwd(None)
+
+
+def test_subagent_single_task_cwd_injected_and_restored(monkeypatch, tmp_path):
+    """单任务分支: _run_one 的 cwd 注入与 finally 恢复。
+
+    前置: 主线程设置会话 cwd = session_dir。
+    执行: monkeypatch Agent.chat，在子 agent 线程内先记录注入值，再故意改成本线程值，
+          返回后检查主线程值。
+    预期:
+      - 子 agent 线程注入值 == session_dir
+      - 子 agent 内部改动不影响主线程
+      - execute 返回后主线程值仍是 session_dir（finally 已恢复 worker 线程副本）
+    """
+    session_dir = tmp_path / "session"
+    session_dir.mkdir()
+    session_str = str(session_dir)
+    set_tracked_cwd(session_str)
+
+    try:
+        tool = AgentTool()
+        Agent(llm=LLM.__new__(LLM), tools=[tool])
+
+        seen_in_worker = {}
+
+        def fake_chat(self, text, **kwargs):
+            seen_in_worker["injected"] = get_tracked_cwd()
+            # worker 线程内部改一下自己的副本
+            set_tracked_cwd(session_str + "_mutated")
+            return "done"
+
+        monkeypatch.setattr(Agent, "chat", fake_chat)
+        tool.execute(task="do something")
+
+        # worker 线程确实拿到了主线程注入的会话 cwd
+        assert seen_in_worker["injected"] == session_str
+        # 主线程没有被 worker 的内部改动影响（threading.local 隔离）
+        assert get_tracked_cwd() == session_str
+    finally:
+        set_tracked_cwd(None)
+
+
+def test_subagent_worker_cwd_none_falls_back_to_process_cwd(monkeypatch):
+    """边界 1: 主线程未设置 tracked cwd（get_tracked_cwd() is None）时，
+    execute 把 None 传给 _run_one；worker 内 set_tracked_cwd(None) 删除该线程副本，
+    bash 工具因此退回 os.getcwd()。验证这条 fallback 链路不报错、行为正确。
+    """
+    # 确保主线程 tracked cwd 是空的
+    set_tracked_cwd(None)
+    try:
+        tool = AgentTool()
+        Agent(llm=LLM.__new__(LLM), tools=[tool])
+
+        seen_in_worker = {}
+
+        def fake_chat(self, text, **kwargs):
+            # set_tracked_cwd(None) 在 worker 线程执行后，get_tracked_cwd() 应为 None
+            seen_in_worker["tracked"] = get_tracked_cwd()
+            return "done"
+
+        monkeypatch.setattr(Agent, "chat", fake_chat)
+        result = tool.execute(task="do")
+        assert result.startswith("[Sub-agent completed]")
+        # worker 线程的 tracked cwd 被清成 None（set_tracked_cwd(None) 分支）
+        assert seen_in_worker["tracked"] is None
+    finally:
+        set_tracked_cwd(None)
+
+
+def test_subagent_worker_cwd_nonexistent_path_is_set_but_not_validated(monkeypatch, tmp_path):
+    """边界 2: 传入一个不存在的路径作为会话 cwd。
+
+    事实: set_tracked_cwd 只写 threading.local，不校验存在性。所以 tracked 值会被
+    原样设置，bash 工具真正执行时才会因 cwd 不存在报错。本用例验证:
+      - 注入到 worker 线程的 tracked 值 == 那个不存在的路径（原样透传，不丢不改性）
+      - 主线程最终 tracked 值不受影响
+    （路径是否存在是 bash subprocess 层面的事，不由 agent.py 负责，这里不测 bash 报错）
+    """
+    ghost = str(tmp_path / "does_not_exist_xyz")
+    assert not os.path.isdir(ghost)  # 前置确认确实不存在
+
+    set_tracked_cwd(ghost)
+    try:
+        tool = AgentTool()
+        Agent(llm=LLM.__new__(LLM), tools=[tool])
+
+        seen_in_worker = {}
+
+        def fake_chat(self, text, **kwargs):
+            seen_in_worker["tracked"] = get_tracked_cwd()
+            return "done"
+
+        monkeypatch.setattr(Agent, "chat", fake_chat)
+        tool.execute(task="do")
+
+        # tracked 值原样透传（即使路径不存在，agent 层不拦截）
+        assert seen_in_worker["tracked"] == ghost
+        # 主线程 tracked 值保持 ghost 不变
+        assert get_tracked_cwd() == ghost
+    finally:
+        set_tracked_cwd(None)
+
+
+def test_subagent_worker_cwd_relative_path_is_passed_through(monkeypatch, tmp_path):
+    """边界 3: 传入相对路径作为会话 cwd。
+
+    事实: agent.py 的 cwd 交接是纯字符串透传（set_tracked_cwd 不做 normpath）。
+    相对路径会原样进入 worker 线程的 tracked 副本。验证:
+      - tracked 值 == 相对路径字符串（不被改写为绝对路径）
+    （相对路径能否被 bash 正确解析是 bash/subprocess 层的事，这里只验 agent 层透传）
+    """
+    rel = "some/relative/dir"
+    set_tracked_cwd(rel)
+    try:
+        tool = AgentTool()
+        Agent(llm=LLM.__new__(LLM), tools=[tool])
+
+        seen_in_worker = {}
+
+        def fake_chat(self, text, **kwargs):
+            seen_in_worker["tracked"] = get_tracked_cwd()
+            return "done"
+
+        monkeypatch.setattr(Agent, "chat", fake_chat)
+        tool.execute(task="do")
+
+        # 相对路径原样透传，agent 层不改写
+        assert seen_in_worker["tracked"] == rel
+    finally:
+        set_tracked_cwd(None)

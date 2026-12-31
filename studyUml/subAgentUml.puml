@@ -1,70 +1,14 @@
 @startuml
 'https://plantuml.com/sequence-diagram
 participant user as user
-participant agent as agent
-participant context as context
-participant LLM as llm
-participant token as token
-participant hook_permission as permission
-participant tools as tools
+participant mainaAgent as mainaAgent
+participant bash as bash
+participant subAgent as subAgent
+participant tool as tool
 autonumber "[00]"
+==隔离机制：三层隔离 + 资源边界控制==
+==bash 集成：execute 与 bash 命令的交互逻辑==
+==父子通信：协议、消息机制、同步/异步、错误链路==
 
-user -> agent: 提出问题 question
-activate agent
-agent -> agent: 开始处理用户请求
-activate context
-agent -> context: 执行回答前的上下文压缩\n是否满足三层压缩条件
-context --> agent: 返回响应
-deactivate context
-loop
-agent -> llm: 执行max_rounds=50的llm+tool的循环
-activate llm
-llm -> llm: 检查最大花费预算：max_cost_used 是否存在
-alt 预算存在:获取锁原子操作
-activate llm
-llm -> llm:  检查预算
-llm -> llm: 计算模型的总费用total_cost
-activate token
-llm -> token: 传入所有model(模型) & 输入侧Token数 & 输出侧Token数
-token -> token: 加载模型匹配下的Token数计费金额
-token -> token: 遍历每对模型的输入& 输出侧Token数
-token -> token: 输入金额=输入侧Token*输入利率/ 1000000\n 输出金额=输出侧Token*输出利率/ 1000000
-token -> token : 总花费cost=输入侧cost+ 输出侧cost
-token --> llm: 返回某模型下的总花费total_cost
-deactivate token
-llm -> llm:1. total_cost=None(报异常:拒绝（怕超了不知道))\n2. 成本  > 预算费用： 抛出异常
-deactivate llm
-end
-llm -> llm: 获取大模型回答，并返回llmResponse响应
-llm -> llm: 获取兜底模型model，并添加进兜底数组中
-loop
-llm -> llm: 遍历模型和创建stream流
-note right of llm
-流式输出（Streaming）是目前大模型工程化落地的标准配置
-LLM 底层是“流”的，数据是被 SSE 协议切碎成一个个 Chunk 推过来的，
-end note
-alt 创建流失败
-llm -> llm: 切换兜底模型: 备用模型可用 + 返回的常见错误： 交给下个兜底模型 发起调用
-end
-llm -> llm: 三次发起尝试获取流 的返回信息response
-llm --> agent: 返回llm的响应response
-end
-deactivate agent
-agent -> agent: 获取response下的tool_calls列表
-alt tool_calls不存在
-agent --> user:  LLM is done, return text结果
-end
-agent -> agent: 获取工具并依次执行
-alt response下的tool_calls列表的size=1
-agent -> permission: 传入 tool工具
-permission --> agent: 返回 hook下response
-alt hook—response=none
-agent ->permission:继续传入工具到 permission
-permission --> agent: 返回 permission 下response
-end
-alt permission—response=none
-agent -> tool: 执行工具
-tool --> agent: 返回响应 & 添加进历史messages数组中
-end
-agent -> user: 返回响应response
+
 @enduml

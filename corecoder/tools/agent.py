@@ -106,6 +106,7 @@ class AgentTool(Tool):
         )
 
     def _dependency_waves(self, work: list[dict]) -> list[list[dict]]:
+        print(f"  [Agent._dependency_waves] 拆波入参: {[item['name'] for item in work]}")
         by_name = {}
         for item in work:
             name = item["name"]
@@ -118,7 +119,9 @@ class AgentTool(Tool):
             valid_deps = []
             if isinstance(dependencies, list):
                 for dependency in dependencies:
-                    if not isinstance(dependency, str) or not dependency.strip():
+                    if not isinstance(dependency, str):
+                        raise ValueError(f"worker {item['name']!r} has an invalid depends_on list")
+                    if not dependency.strip():
                         raise ValueError(f"worker {item['name']!r} has an invalid depends_on list")
                     valid_deps.append(dependency.strip())
             else:
@@ -159,13 +162,16 @@ class AgentTool(Tool):
                 if item["name"] not in ready_names:
                     new_pending.append(item)
             pending = new_pending
+        print(f"  [Agent._dependency_waves] 拆波完成: {len(waves)} 波, 每波={[[i['name'] for i in w] for w in waves]}")
         return waves
 
     def _run_one(self, item: dict, cwd: str | None, dependency_reports: dict | None = None) -> str:
         # Each worker gets the session cwd without leaking its own cd back.
         from .bash import get_tracked_cwd, set_tracked_cwd
 
+        print(f"  [Agent._run_one] worker={item.get('name')}  cwd={cwd}  mode={item.get('mode', 'coder')}")
         previous = get_tracked_cwd()
+        print(f"  [Agent._run_one] 线程原 cwd={previous!r}, 注入会话 cwd={cwd!r}")
         try:
             set_tracked_cwd(cwd)
             name = item.get("name")
@@ -180,31 +186,58 @@ class AgentTool(Tool):
                 for dependency, report in dependency_reports.items():
                     upstream_parts.append(f"### {dependency}\n{report}")
                 prompt += "\n\nCompleted upstream reports:\n" + "\n\n".join(upstream_parts)
+            print(f"  [Agent._run_one] prompt 长度={len(prompt)}, 前80字符={prompt!r:.80}")
 
-                #关键:!!!!!
             result = self._new_subagent(item.get("mode", "coder")).chat(prompt)
+            print(f"  [Agent._run_one] 子 agent 返回结果长度={len(result)}")
             if len(result) > 5000:
                 result = result[:4500] + "\n... (sub-agent output truncated)"
+                print(f"  [Agent._run_one] 结果超 5000 字, 截断为 4500 字 + 提示语")
             return result
         except Exception as e:  # noqa: BLE001
+            print(f"  [Agent._run_one] worker={item.get('name')} 异常: {type(e).__name__}: {e}")
             return f"Sub-agent error: {e}"
         finally:
             set_tracked_cwd(previous)
+            print(f"  [Agent._run_one] 恢复线程原 cwd={previous!r}")
 
     def execute(self, task: str | None = None, tasks: list[dict] | None = None, mode: str = "coder") -> str:
+        print(f"  [Agent.execute] 入参: task={task!r:.60}  tasks={tasks!r:.60}  mode={mode}")
         if self._parent_agent is None:
+            print(f"  [Agent.execute] _parent_agent is None, 返回错误")
             return "Error: agent tool not initialized (no parent agent)"
-        if (task is None) == (tasks is None):
+
+        # task 和 tasks 必须且只能给一个：两者都为 None，或两者都不为 None，都是非法
+        task_is_none = task is None
+        tasks_is_none = tasks is None
+        if task_is_none == tasks_is_none:
+            print(f"  [Agent.execute] task/tasks 二选一校验失败: task_is_none={task_is_none} tasks_is_none={tasks_is_none}")
             return "Error: provide exactly one of 'task' or 'tasks'"
-        if not isinstance(mode, str) or mode not in {"coder", "research"}:
+
+        if not isinstance(mode, str):
+            print(f"  [Agent.execute] mode 不是字符串: {mode!r}")
+            return f"Error: invalid mode {mode!r}; expected 'coder' or 'research'"
+        if mode not in {"coder", "research"}:
+            print(f"  [Agent.execute] mode 非法: {mode!r}")
             return f"Error: invalid mode {mode!r}; expected 'coder' or 'research'"
 
         if task is not None:
-            if not isinstance(task, str) or not task.strip():
+            if not isinstance(task, str):
+                print(f"  [Agent.execute] task 不是字符串: {type(task).__name__}")
+                return "Error: task must be a non-empty string"
+            if not task.strip():
+                print(f"  [Agent.execute] task 是空字符串")
                 return "Error: task must be a non-empty string"
             work = [{"task": task, "mode": mode}]
         else:
-            if not isinstance(tasks, list) or not 1 <= len(tasks) <= _MAX_TEAM_SIZE:
+            if not isinstance(tasks, list):
+                print(f"  [Agent.execute] tasks 不是列表: {type(tasks).__name__}")
+                return f"Error: tasks must contain 1 to {_MAX_TEAM_SIZE} workers"
+            if len(tasks) < 1:
+                print(f"  [Agent.execute] tasks 列表为空")
+                return f"Error: tasks must contain 1 to {_MAX_TEAM_SIZE} workers"
+            if len(tasks) > _MAX_TEAM_SIZE:
+                print(f"  [Agent.execute] tasks 超过上限: {len(tasks)} > {_MAX_TEAM_SIZE}")
                 return f"Error: tasks must contain 1 to {_MAX_TEAM_SIZE} workers"
             work = []
             for i, item in enumerate(tasks, 1):
@@ -217,14 +250,27 @@ class AgentTool(Tool):
                     prompt = None
                     name = None
                     worker_mode = None
-                if not isinstance(prompt, str) or not prompt.strip():
+                if not isinstance(prompt, str):
+                    print(f"  [Agent.execute] task {i} 的 task 不是字符串: {type(prompt).__name__}")
                     return f"Error: task {i} needs a non-empty 'task' string"
-                if name is not None and (not isinstance(name, str) or not name.strip()):
-                    return f"Error: task {i} needs a non-empty 'name' when provided"
-                if not isinstance(worker_mode, str) or worker_mode not in {"coder", "research"}:
+                if not prompt.strip():
+                    print(f"  [Agent.execute] task {i} 的 task 是空字符串")
+                    return f"Error: task {i} needs a non-empty 'task' string"
+                if name is not None:
+                    if not isinstance(name, str):
+                        print(f"  [Agent.execute] task {i} 的 name 不是字符串: {type(name).__name__}")
+                        return f"Error: task {i} needs a non-empty 'name' when provided"
+                    if not name.strip():
+                        print(f"  [Agent.execute] task {i} 的 name 是空字符串")
+                        return f"Error: task {i} needs a non-empty 'name' when provided"
+                if not isinstance(worker_mode, str):
+                    print(f"  [Agent.execute] task {i} 的 mode 不是字符串: {type(worker_mode).__name__}")
+                    return f"Error: task {i} has invalid mode {worker_mode!r}; expected 'coder' or 'research'"
+                if worker_mode not in {"coder", "research"}:
+                    print(f"  [Agent.execute] task {i} 的 mode 非法: {worker_mode!r}")
                     return f"Error: task {i} has invalid mode {worker_mode!r}; expected 'coder' or 'research'"
                 # 如果没给名字就自动编号
-                if name:
+                if name is not None:
                     final_name = name.strip()
                 else:
                     final_name = f"agent-{i}"
@@ -240,33 +286,44 @@ class AgentTool(Tool):
         from .bash import get_tracked_cwd
 
         cwd = get_tracked_cwd()
+        print(f"  [Agent.execute] 会话 cwd={cwd!r}, 准备启动 {len(work)} 个 worker")
+
         if task is not None:
             result = self._run_one(work[0], cwd)
             if result.startswith("Sub-agent error:"):
+                print(f"  [Agent.execute] 单 worker 失败, 直接返回错误")
                 return result
+            print(f"  [Agent.execute] 单 worker 成功, 返回 [Sub-agent completed] 包装结果")
             return f"[Sub-agent completed]\n{result}"
 
         try:
             waves = self._dependency_waves(work)
         except ValueError as e:
+            print(f"  [Agent.execute] 依赖拆波失败: {e}")
             return f"Error: {e}"
 
         results = {}
         for wave in waves:
+            print(f"  [Agent.execute] 当前波: {[item['name'] for item in wave]}")
             ready = []
             for item in wave:
                 # 检查是否有上游 worker 失败了
                 failed_dependency = None
                 for dependency in item["depends_on"]:
                     dep_result = results[dependency]
-                    if dep_result.startswith(("Sub-agent error:", "Sub-agent skipped:")):
+                    if dep_result.startswith("Sub-agent error:"):
+                        failed_dependency = dependency
+                        break
+                    if dep_result.startswith("Sub-agent skipped:"):
                         failed_dependency = dependency
                         break
                 if failed_dependency is not None:
+                    print(f"  [Agent.execute] worker={item['name']} 上游 {failed_dependency!r} 失败, 跳过")
                     results[item["name"]] = f"Sub-agent skipped: dependency {failed_dependency!r} failed"
                 else:
                     ready.append(item)
             if not ready:
+                print(f"  [Agent.execute] 当前波没有可执行 worker, 继续下一波")
                 continue
 
             # 把每个 worker 的上游报告准备好
@@ -277,15 +334,19 @@ class AgentTool(Tool):
                 return self._run_one(item, cwd, upstream_reports)
 
             max_workers = min(4, len(ready))
+            print(f"  [Agent.execute] 并行执行 {len(ready)} 个 worker, max_workers={max_workers}")
             with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
                 completed = list(pool.map(run_worker, ready))
 
             # 按名字存结果
             for item, result in zip(ready, completed):
                 results[item["name"]] = result
+                print(f"  [Agent.execute] worker={item['name']} 完成, 结果长度={len(result)}")
 
         # 生成汇总报告
         reports = []
         for item in work:
             reports.append(f"### {item['name']}\n{results[item['name']]}")
-        return f"[Sub-agent team: {len(work)} reports]\n\n" + "\n\n".join(reports)
+        final_report = f"[Sub-agent team: {len(work)} reports]\n\n" + "\n\n".join(reports)
+        print(f"  [Agent.execute] 汇总报告长度={len(final_report)}, 返回父上下文")
+        return final_report
