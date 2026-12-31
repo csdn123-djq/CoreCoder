@@ -45,6 +45,7 @@ class Agent:
         self._tool_by_name = {}
         for t in self.tools:
             self._tool_by_name[t.name] = t
+     #在创建sub_Agent时，会上继承corecoder/Agent下的Agent.py文件，new_sub_Agent时独自对子Agent时创建message=[]的列表
         self.messages: list[dict] = []
         self.context = ContextManager(max_tokens=max_context_tokens)
         self.max_rounds = max_rounds
@@ -55,7 +56,8 @@ class Agent:
 
         # wire up sub-agent capability
         for t in self.tools:
-      # 遍历自己的工具列表，找到`AgentTool` 实例，把`self` （当前主 agent）赋值给它的`_parent_agent` 属性。
+      # 遍历（当前主 agent）的工具列表，找到`AgentTool` 实例，把`self` （当前主 agent）赋值给AgentTool的`_parent_agent` 属性。
+      # 这样 AgentTool能根据其parent_agent寻找到父Agent
       # 因为 AgentTool 是个普通工具 ，主 agent 循环里调用工具的流程对它没有任何特殊处理
             if isinstance(t, AgentTool):
                 t._parent_agent = self
@@ -313,14 +315,12 @@ class Agent:
                 if results[i] is None:
                     futures[i] = pool.submit(run, i, tc, session_cwd)
 
-            # ── 去糖前: for i, future in futures.items():
-            # ── 去糖后: 显式遍历字典项，手动取 key 和 value
+            # 显式遍历字典项，手动取 key 和 value
             for item in futures.items():
                 submitted_index = item[0]  # key: 提交时的索引（0,1,2...）
                 future = item[1]  # value: 对应的 future 对象
 
-                # ── 去糖前: i, results[i], worker_cwd = future.result()
-                # ── 去糖后: 显式接住 worker 返回的三元组，不隐式解包
+                # 显式接住 worker 返回的三元组，不隐式解包
                 result_tuple = future.result()  # worker 的返回值，是一个三元组
                 returned_index = result_tuple[0]  # 第 1 项: worker 启动时传入的 i
                 tool_output = result_tuple[1]  # 第 2 项: 工具的实际执行结果
@@ -330,13 +330,11 @@ class Agent:
                 results[submitted_index] = tool_output
 
                 # 防御性校验: worker 汇报的索引必须等于提交时的索引
-                # （原代码靠解包覆盖隐式校验，这里显式检查）
                 if returned_index != submitted_index:
                     raise RuntimeError(
                         f"worker 返回索引不一致: 提交时={submitted_index}, 返回={returned_index}"
                     )
 
-                # ── 去糖前: if worker_cwd is not None:
                 # ── 去糖后: 显式分支分离
                 if worker_cwd is None:
                     # 分支 A: bash 没改目录（或根本不是 bash 工具），不更新 session_cwd

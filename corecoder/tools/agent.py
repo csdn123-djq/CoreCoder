@@ -88,7 +88,7 @@ class AgentTool(Tool):
         tools = []
         for original in parent.tools:
             if original.name == "agent":
-                continue  # no recursive agents
+                continue  #  子 agent 构造时，工具列表里没有 AgentTool，这段循环空转，子 agent 永远拿不到"开分身"的入口。
             if mode == "research" and original.name not in Permission.READ_ONLY:
                 continue
             tool = copy.copy(original)
